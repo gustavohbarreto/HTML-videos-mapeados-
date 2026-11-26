@@ -1,0 +1,800 @@
+"use strict";
+
+const $ = (query, root = document) => root.querySelector(query);
+const $$ = (query, root = document) => [...root.querySelectorAll(query)];
+const labels = {
+  initial: "Frame inicial", peak: "Movimento máximo", final: "Frame final",
+  video: "Prompt mestre de vídeo", selection: "Seleção dos frames",
+  grid: "Grade dos quadros", skill: "Protocolo da skill",
+};
+const roles = ["initial", "peak", "final", "video"];
+const title = {initial: "Imagem inicial", peak: "Imagem intermediária", final: "Imagem final", video: labels.video};
+const stageList = ["Propriedades e timestamps", "Análise de movimento e luz", "Níveis de áudio",
+  "Extração de referências", "Grade cronológica", "Geração e validação dos prompts"];
+const stages = [/formato/, /mudanças visuais/, /áudio/, /resolução original/, /grade cronológica/, /prompts locais/];
+const busy = (item) => ["queued", "running"].includes(item?.status);
+const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) =>
+  ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[char]));
+const localDate = (value) => value ? new Date(value).toLocaleString("pt-BR") : "Versão original";
+const size = (bytes) => new Intl.NumberFormat("pt-BR", {maximumFractionDigits: 1}).format(bytes / 1048576) + " MB";
+const roleButtons = (values) => values.map((key) => `<option value="${key}">${escape(title[key] || labels[key])}</option>`).join("");
+const active = (key) => project?.prompts[key]?.versions.find((item) => item.number === project.prompts[key].active);
+const base = (item = project) => "/api/projects/" + item.id;
+const asset = (path) => base() + "/asset/" + path;
+const stamp = (item) => `#${String(item.index).padStart(4, "0")} · ${item.time} s`;
+const currentRoles = () => roles.filter((role) => active(role));
+
+let project = null;
+let runtime = null;
+let toastTimer, pollTimer, sourceSignature, characterSignature;
+let uploading = false;
+let frameView = [], framePosition = 0, timelineFrame = null;
+let reviewContext = null;
+let dialogName = "";
+
+async function request(path, method = "GET", body) {
+  const options = {method, headers: {"X-Studio-Request": "1"}};
+  if (body !== undefined) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (response.status === 401 && path !== "/api/session" && path !== "/api/status") showAccess(false);
+  if (!response.ok) throw new Error(data.error || "A operação não foi concluída.");
+  return data;
+}
+
+function notify(message) {
+  const element = $("#toast");
+  element.hidden = false;
+  element.textContent = message;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { element.hidden = true; }, 5000);
+}
+
+function button(label, action, data = "", kind = "ghost") {
+  return `<button class="button ${kind}" type="button" data-action="${action}" ${data}>${label}</button>`;
+}
+
+function download(label, path) {
+  return `<a class="button ghost" href="${asset(path)}?download=1" download>${label}</a>`;
+}
+
+function lastProjectKey() {
+  const workspace = runtime?.workspace;
+  return workspace && workspace !== "local" ? "studio:last-project:" + workspace : "studio:last-project";
+}
+
+function display(item, full = true, persist = true) {
+  const changedProject = item?.id !== project?.id;
+  project = item;
+  if (persist && project) localStorage.setItem(lastProjectKey(), project.id);
+  else if (persist) localStorage.removeItem(lastProjectKey());
+  if (changedProject) $("#desired-changes").value = project?.intent || "";
+  $("#project-label").textContent = project?.name || "Novo projeto";
+  if (full) {
+    renderFiles();
+    renderExtraReferences();
+    renderResults();
+  }
+  renderProgress();
+  clearTimeout(pollTimer);
+  if (busy(project)) pollTimer = setTimeout(poll, 450);
+}
+
+async function poll() {
+  const id = project?.id;
+  if (!id) return;
+  try {
+    const updated = await request(base());
+    if (project?.id === id) display(updated, !busy(updated));
+  } catch (error) {
+    notify(error.message);
+    if (project?.id === id) pollTimer = setTimeout(poll, 1600);
+  }
+}
+
+function renderFiles() {
+  const source = project?.source;
+  const key = (project?.id || "") + (source?.id || "") + (project?.analysis ? ":analyzed" : "");
+  if (key !== sourceSignature) {
+    sourceSignature = key;
+    const host = $("#source-content");
+    if (!source) {
+      host.innerHTML = `<div class="dropzone" id="video-drop">
+        <div class="upload-icon" aria-hidden="true">↑</div>
+        <strong>Arraste seu vídeo aqui</strong>
+        <p>MP4, MOV, WebM e outros formatos compatíveis</p>
+        ${button("Selecionar vídeo", "pick-video", "", "secondary")}
+        <p>Até 512 MB · 10 min</p>
+      </div>`;
+    } else {
+      host.innerHTML = `<div id="video-drop">
+        <video id="source-player" src="${asset("source")}" controls preload="metadata" playsinline aria-label="Reprodutor do vídeo fonte"></video>
+        <div class="file-strip"><div><strong>${escape(source.name)}</strong><small>${size(source.size)}</small></div>
+        <div class="actions">${button("Substituir", "pick-video")}
+        ${!project.analysis ? button("Remover", "remove-video", "", "ghost danger") : ""}</div></div>
+        <p id="playback-error" class="error" hidden></p></div>`;
+      $("#source-player").addEventListener("error", (event) => {
+        const player = event.currentTarget;
+        if (!player.dataset.fallback) {
+          player.dataset.fallback = "1";
+          player.src = asset("playback");
+        } else {
+          const problem = $("#playback-error");
+          problem.hidden = false;
+          problem.textContent = "O navegador não conseguiu reproduzir a prévia. Se o FFmpeg aceitar o arquivo, você ainda pode analisá-lo.";
+        }
+      });
+    }
+  }
+  const character = project?.character;
+  const charKey = (project?.id || "") + (character?.id || "");
+  if (charKey !== characterSignature) {
+    characterSignature = charKey;
+    $("#character-content").innerHTML = character ?
+      `<div><h3>${escape(character.name)}</h3><p class="muted">${character.width} × ${character.height}</p>
+      <div class="actions">${download("Baixar referência", "character")}
+      ${button("Trocar", "pick-character")}${button("Remover", "remove-character")}</div></div>` :
+      `<button class="character-drop" type="button" data-action="pick-character"><span aria-hidden="true">＋</span> Adicionar imagem <small class="muted">(opcional)</small></button>
+      <p class="character-format">PNG, JPEG ou WebP · Até 20 MB</p>`;
+  }
+}
+
+function renderExtraReferences() {
+  const items = project?.extra_references || [];
+  $("#extra-references").innerHTML = `<div class="actions result-section">
+    ${button("Adicionar referências complementares", "pick-references")}</div>
+    ${items.map((item) => `<div class="file-strip"><span>${escape(item.name)}</span><div class="actions">
+      ${download("Baixar referência", "reference/" + item.id)}
+      ${button("Remover", "remove-reference", `data-id="${item.id}"`)}</div></div>`).join("")}`;
+}
+
+function renderProgress() {
+  const complete = project?.status === "complete";
+  const stage = project?.stage || "";
+  const index = complete ? stageList.length : stages.findIndex((regex) => regex.test(stage));
+  $("#process-subtitle").textContent = uploading ? "Recebendo arquivo" :
+    complete ? "Análise local concluída" : project?.status === "cancelled" ? "Análise cancelada" :
+    stage && busy(project) ? stage : project?.source ? "Pronto para analisar" : "Aguardando vídeo";
+  const rows = stageList.map((label, i) => {
+    const state = i < index ? "complete" : i === index ? "current" : "";
+    return `<li class="${state}"><span aria-hidden="true">${state === "complete" ? "✓" : state === "current" ? "●" : "○"}</span>${label}</li>`;
+  }).join("");
+  const progress = project?.progress;
+  const stopped = ["cancelled", "interrupted", "failed"].includes(project?.status);
+  $("#progress-state").innerHTML = `<ol class="process-steps">${rows}</ol>
+    ${progress ? `<progress aria-label="Quadros medidos" value="${progress.done}" max="${progress.total}"></progress>
+      <p class="muted">${progress.done} de ${progress.total} quadros medidos</p>` : ""}
+    ${project?.error ? `<p class="error">${escape(stage)}. ${escape(project.error)}</p>` : ""}
+    ${busy(project) ? button("Cancelar análise", "cancel") : ""}
+    ${stopped ? '<p class="muted">Tente novamente para retomar etapas salvas.</p>' : ""}`;
+  $("#desired-changes").disabled = !project || busy(project);
+  $('[data-action="save-intent"]').disabled = !project || busy(project);
+  const analyze = $("#analyze");
+  analyze.disabled = !project?.source || uploading || busy(project) || complete || runtime?.ffmpeg === false;
+  analyze.textContent = complete ? "✓ Análise concluída" : stopped ? "↻ Retomar análise" : "▸ Analisar vídeo";
+  for (const item of $$("[data-step]")) {
+    const selected = item.dataset.step === (complete ? "analysis" : "upload");
+    if (selected) item.setAttribute("aria-current", "step");
+    else item.removeAttribute("aria-current");
+  }
+}
+
+function metric(label, value) {
+  return `<div class="metric"><dt>${label}</dt><dd>${escape(value ?? "Indisponível")}</dd></div>`;
+}
+
+function frameCard(index, role = "", sequence = 0) {
+  const frame = project.references[index];
+  const caption = role === "initial" ? "Composição de abertura automática ou quadro inicial escolhido." :
+    role === "final" ? "Composição de encerramento automática ou quadro final escolhido." :
+    role === "peak" && index === project.analysis.selection.peak ?
+      `Seleção por diferença da abertura (${frame.departure}/255) e mudança entre quadros (${frame.motion}/255).` :
+    role === "peak" ? "Quadro intermediário selecionado manualmente." : "";
+  return `<article class="frame-card">
+    <button type="button" class="frame-zoom" data-action="view" data-index="${index}" aria-label="Ampliar quadro ${index}">
+      <img loading="lazy" src="${asset("thumb/" + index)}" alt="Quadro ${index} da gravação">
+    </button><div class="frame-info"><h3>${role ? labels[role] : "Quadro " + sequence}</h3>
+      <p>${escape(stamp(frame))}${role ? ` · ${project.analysis.meta.width} × ${project.analysis.meta.height}` : ""}</p>
+      ${caption ? `<p class="caption">${escape(caption)}</p>` : ""}
+      <div class="actions">${download("↓ PNG", "frame/" + index)}
+      ${role ? button("Copiar prompt", "copy-prompt", `data-role="${role}"${project.stale.includes(role) ? " disabled" : ""}`) : ""}</div>
+    </div></article>`;
+}
+
+function renderResults() {
+  const root = $("#results");
+  if (!project?.analysis) {
+    root.innerHTML = "";
+    return;
+  }
+  const oldTargets = $("#review-target") ? selected("#review-target") : [];
+  const previous = Object.fromEntries(["review-message", "proposal-text"].map((id) => [id, $("#" + id)?.value || ""]));
+  const open = $$("details[open]", root).map((item) => item.id).filter(Boolean);
+  const {meta, cuts, basis, limits, audio_levels: audio} = project.analysis;
+  const selection = project.selection;
+  const stale = project.stale.length > 0;
+  root.innerHTML = `
+    <section id="references" class="panel result-section">
+      <div class="section-heading"><div><h2>Informações técnicas</h2><p>Propriedades do arquivo e da faixa decodificada.</p></div></div>
+      <dl class="metrics">
+        ${metric("Duração", meta.duration + " s")}${metric("FPS médio", (meta.fps === "0/0" ? "Indisponível" : meta.fps) + " · " + meta.timing)}
+        ${metric("Quadros reais", meta.frame_count)}${metric("Último timestamp", meta.last_frame + " s")}
+        ${metric("Resolução visual", meta.width + " × " + meta.height)}${metric("Proporção", meta.aspect)}
+        ${metric("Formato", meta.format.split(",").slice(0, 3).join(", "))}${metric("Codec", meta.codec)}
+        ${metric("Arquivo", size(meta.size))}${metric("Cor", Object.values(meta.color).join(" · ") || "Não informada")}
+        ${metric("Áudio", meta.audio ? meta.audio.codec_name + " · " + meta.audio.channels + " canais" : "Ausente")}
+        ${metric("Tomadas estimadas", (cuts.length + 1) + " · heurística")}
+      </dl>
+      <details id="diagnostics"><summary>Diagnóstico audiovisual e limites</summary>
+        <p>${escape(basis)} ${escape(limits)}</p><p>${escape(meta.duration_basis)}. PTS inicial da faixa: ${escape(meta.stream_start)} s. ${escape(meta.fps_basis || "")}.</p>
+        <p>Maior variação consecutiva no quadro ${project.analysis.motion_max}. Luma mínima no quadro ${project.analysis.luma.min}
+        e máxima no quadro ${project.analysis.luma.max}.</p>
+        ${project.analysis.registration ? `<p>Registro espacial: ${project.analysis.registration.registered} pares
+        com correlação suficiente, ${project.analysis.registration.displaced} com deslocamento detectado.</p>` : ""}
+        <p>${audio ? escape(audio.error || `Áudio medido · média ${audio.mean_volume ?? "indisponível"} dBFS · pico ${audio.max_volume ?? "indisponível"} dBFS`) : "Sem faixa de áudio."}</p>
+      </details>
+    </section>
+    <section class="panel result-section" aria-labelledby="refs-title">
+      <div class="section-heading"><div><h2 id="refs-title">Referências principais</h2><p>Quadros PNG na resolução visual original.</p></div>
+      ${button("Linha do tempo", "timeline", "", "secondary")}</div>
+      <div class="reference-grid">${roles.slice(0, 3).map((role) => frameCard(selection[role], role)).join("")}</div>
+    </section>
+    <section class="panel result-section">
+      <div class="section-heading"><div><h2>Grade dos 12 frames principais</h2><p>${selection.grid.length} quadros em ordem cronológica.</p></div>
+      <div class="actions">${download("↓ Baixar grade completa", "grid")}${download("↓ Quadros em ZIP", "archive")}</div></div>
+      <div class="contact-grid">${selection.grid.map((index, i) => frameCard(index, "", i + 1)).join("")}</div>
+    </section>
+    <section id="prompts" class="panel result-section">
+      <div class="section-heading"><div><h2>Prompts</h2><p>Texto integral em inglês, com histórico individual.</p></div>
+      ${stale ? button("Regenerar afetados", "regenerate", "", "primary") : button("Revisar externamente", "external", "", "secondary")}</div>
+      ${stale ? '<p class="notice">As referências mudaram. Regenere os prompts afetados antes de copiar.</p>' : ""}
+      <div class="prompt-list">${roles.map(promptCard).join("")}</div>
+      <details id="order"><summary>Ordem das referências para o gerador de vídeo</summary><ol>
+        ${roles.slice(0, 3).map((key) => `<li>${labels[key]} aprovado com o personagem · ${escape(stamp(project.references[selection[key]]))}</li>`).join("")}
+        <li>Grade auxiliar de movimento e temporalidade</li></ol>
+        <p>As três imagens aprovadas têm prioridade visual. A grade orienta a progressão temporal e deve ficar fora do resultado.</p></details>
+    </section>
+    <section id="corrections" class="panel result-section">
+      <div class="section-heading"><div><h2>Melhorias e Correções</h2><p>Registre critérios locais ou importe uma revisão visual feita externamente.</p></div></div>
+      <div class="review-log">${project.history.map(historyItem).join("")}</div>
+      <div id="proposal-list">${project.proposals.map(proposalCard).join("")}</div>
+      <label for="review-target">O que deseja corrigir?</label>
+      <select id="review-target" multiple aria-describedby="target-hint">${roleButtons([...roles, "selection", "grid", "skill"])}</select>
+      <p class="muted" id="target-hint">Com a seleção vazia, o Studio tenta identificar os alvos no texto.</p>
+      <label for="review-message">Descreva o problema</label><textarea id="review-message" rows="3" maxlength="16000"></textarea>
+      <label for="review-attachment">Resultado de comparação (opcional)</label>
+      <input id="review-attachment" type="file" accept="image/png,image/jpeg,image/webp,video/*,.mkv,.avi">
+      <details id="proposal-detail"><summary>Propor uma regra reutilizável</summary>
+      <label for="proposal-text">Regra para aprovação</label><textarea id="proposal-text" maxlength="4000"></textarea></details>
+      <div class="actions result-section">${button("Registrar correção", "correct", "", "primary")}
+      ${button("Revisar externamente", "external", "", "secondary")}</div>
+    </section>`;
+  for (const [id, value] of Object.entries(previous)) $("#" + id).value = value;
+  for (const id of open) if ($("#" + id)) $("#" + id).open = true;
+  for (const option of $("#review-target").options) option.selected = oldTargets.includes(option.value);
+}
+
+function promptCard(role) {
+  const version = active(role);
+  if (!version) return "";
+  const stale = project.stale.includes(role);
+  return `<details id="prompt-${role}"><summary>${title[role]} · v${version.number}${stale ? " · precisa regenerar" : version.approved ? " · aprovado" : ""}</summary>
+    <p class="muted">${escape(localDate(version.date))} · ${escape(version.reason)} · ${version.source === "local" ? "Geração local" : "Revisão importada"}</p>
+    <p>${role === "video" ? "Anexe as três imagens aprovadas e a grade na ordem indicada abaixo." :
+      "Imagem 01 · quadro extraído. Imagem 02 · referência oficial do personagem."}</p>
+    <div class="actions">${button("Copiar prompt", "copy-prompt", `data-role="${role}"${stale ? " disabled" : ""}`)}
+      ${button("Histórico e versões", "versions", `data-role="${role}"`)}
+      ${button("Solicitar correção", "target", `data-role="${role}"`)}</div>
+    <pre>${escape(version.body)}</pre></details>`;
+}
+
+function historyItem(entry) {
+  const attachments = entry.attachments.map((id) => project.comparisons.find((item) => item.id === id)).filter(Boolean);
+  return `<article class="message"><small class="muted">${escape(localDate(entry.date))}</small>
+    <h3>Solicitação</h3><p>${escape(entry.message)}</p><h3>Diagnóstico</h3><p>${escape(entry.diagnostic)}</p>
+    <div class="actions">${attachments.map((item) =>
+      download("Baixar comparação · " + escape(item.name), "comparison/" + item.id)).join("")}</div></article>`;
+}
+
+function proposalCard(item) {
+  return `<article class="rule-row"><h3>${escape(item.text)}</h3>
+    <p class="muted">${escape(item.category)} · ${escape(item.problem)}</p>
+    <dl><dt>Justificativa</dt><dd>${escape(item.reason)}</dd><dt>Escopo</dt><dd>${escape(item.scope)}</dd>
+    <dt>Benefício</dt><dd>${escape(item.benefit)}</dd><dt>Possível consequência</dt><dd>${escape(item.tradeoff)}</dd></dl>
+    <div class="actions">${item.status === "pending" ?
+      [["Aplicar somente neste projeto", "project"], ["Incorporar à skill", "skill"], ["Descartar sugestão", "dismissed"]]
+        .filter(([, decision]) => decision !== "skill" || item.category !== "projeto")
+        .map(([name, decision]) => button(name, "proposal", `data-id="${item.id}" data-decision="${decision}"`)).join("") :
+      `<p>${{project: "Aplicada ao projeto", skill: "Incorporada à skill", dismissed: "Descartada"}[item.status]}</p>`}</div></article>`;
+}
+
+function modal(name, heading, content) {
+  dialogName = name;
+  $("#modal-title").textContent = heading;
+  $("#modal-body").innerHTML = content;
+  if (!$("#modal").open) $("#modal").showModal();
+}
+
+function frameModal(index) {
+  frameView = [...new Set([...project.selection.grid, ...roles.slice(0, 3).map((role) => project.selection[role]), index])].sort((a, b) => a - b);
+  framePosition = frameView.indexOf(index);
+  showFrame();
+}
+
+function showFrame() {
+  const index = frameView[framePosition];
+  const frame = project.references[index] || timelineFrame;
+  modal("frame", stamp(frame), `<div class="frame-view"><img src="${asset("frame/" + index)}" alt="Quadro ${index} em resolução original"></div>
+    <div class="actions">${button("← Anterior", "previous", framePosition ? "" : "disabled")}
+    ${button("Próximo →", "next", framePosition + 1 < frameView.length ? "" : "disabled")}
+    ${button("Alternar zoom", "zoom")}${download("↓ Baixar PNG", "frame/" + index)}</div>`);
+}
+
+function timeline() {
+  const total = project.analysis.meta.frame_count;
+  const index = project.selection.peak;
+  timelineFrame = null;
+  modal("timeline", "Linha do tempo de quadros", `<div class="timeline">
+    <div><label for="timeline-index">Índice · 0 a ${total - 1}</label>
+      <input type="number" min="0" max="${total - 1}" step="1" value="${index}" id="timeline-index">
+      <input type="range" min="0" max="${total - 1}" step="1" value="${index}" id="timeline-slider" aria-label="Navegar pelos índices dos quadros">
+      ${button("Inspecionar quadro", "inspect", "", "secondary")}
+      <label for="frame-target">Usar em</label><select id="frame-target">
+      ${roleButtons(roles.slice(0, 3))}
+      ${project.selection.grid.map((slot, i) => `<option value="grid:${i}">Grade ${i + 1} · #${slot}</option>`).join("")}
+      </select>
+      <div class="actions result-section">${button("Aplicar quadro", "select-frame", "", "primary")}</div>
+    </div><div id="timeline-preview"></div></div>`);
+  return inspect(index);
+}
+
+async function inspect(index) {
+  const item = await request(base() + "/frame", "POST", {index});
+  timelineFrame = item;
+  const preview = $("#timeline-preview");
+  if (preview) preview.innerHTML = `<div class="frame-view"><img alt="Quadro ${index}" src="${asset("frame/" + index)}"></div>
+    <p class="muted">${escape(stamp(item))} · Luma ${item.luma}/255 · Mudança ${item.motion}/255</p>
+    ${download("↓ PNG", "frame/" + index)}`;
+}
+
+function versions(role) {
+  const entry = project.prompts[role];
+  modal("versions", "Versões · " + title[role], entry.versions.slice().reverse().map((version) =>
+    `<details ${version.number === entry.active ? "open" : ""}><summary>v${version.number}
+      ${version.number === entry.active ? " · ativa" : ""}${version.approved ? " · aprovada" : ""} · ${escape(localDate(version.date))}</summary>
+      <p>${escape(version.reason)} ${escape(version.diagnostic)}</p>
+      ${version.request ? `<p>${escape(version.request)}</p>` : ""}
+      <div class="actions">${button("Copiar versão", "copy-version", `data-role="${role}" data-number="${version.number}"`)}
+      ${button(version.approved ? "Remover aprovação" : "Aprovar", "version-decision", `data-role="${role}" data-number="${version.number}" data-decision="approve"`)}
+      ${version.number !== entry.active ? button("Restaurar", "version-decision", `data-role="${role}" data-number="${version.number}" data-decision="restore"`) : ""}
+      ${version.number > 1 ? button("Comparar com anterior", "compare", `data-role="${role}" data-number="${version.number}"`) : ""}</div>
+      <pre>${escape(version.body)}</pre></details>`).join(""));
+}
+
+function compareBody(oldText, newText) {
+  const left = oldText.split("\n"), right = newText.split("\n");
+  function show(lines, other) {
+    const matching = new Set(other);
+    return lines.map((line) => matching.has(line) || !line ? escape(line) : `<mark>${escape(line)}</mark>`).join("\n");
+  }
+  return `<div class="diff"><div><h3>Anterior</h3><pre>${show(left, right)}</pre></div>
+    <div><h3>Selecionada</h3><pre>${show(right, left)}</pre></div></div>`;
+}
+
+async function history() {
+  const items = await request("/api/projects");
+  modal("history", "Histórico de projetos", `<div class="project-list">${items.length ? items.map((item) =>
+    `<article class="project-row"><div><strong>${escape(item.name)}</strong><p class="muted">${escape(item.source?.name || "Sem vídeo")} · ${escape(localDate(item.updated))}</p></div>
+    <div class="actions">${button("Abrir", "open-project", `data-id="${item.id}"`, "secondary")}
+    ${button("Renomear", "rename", `data-id="${item.id}"`)}
+    ${button("Duplicar", "duplicate", `data-id="${item.id}"`)}
+    ${button("Excluir", "delete", `data-id="${item.id}"`, "ghost danger")}</div></article>`).join("") : "<p>Nenhum projeto criado.</p>"}</div>
+    <div class="actions">${button("Novo projeto", "new", "", "primary")}</div>`);
+}
+
+async function skillEditor() {
+  const skill = await request("/api/skill");
+  const ruleText = (entry) => entry.rules.map((rule) => `[${rule.enabled ? "ativa" : "desativada"}] ${rule.category} · ${rule.text}`).join("\n");
+  modal("skill", "Video Reconstruction Master", `<p>Versão ${skill.active.version} · ${escape(localDate(skill.active.date))}</p>
+    <details id="skill-original"><summary>Skill original · SHA-256 ${escape(skill.hash.slice(0, 12))}</summary>
+      ${button("Copiar skill original", "copy-dom", 'data-element="original-body"')}
+      <pre id="original-body">${escape(skill.original)}</pre></details>
+    <details id="skill-rules" open><summary>Regras permanentes</summary>
+      ${skill.active.rules.map((rule) => `<div class="rule-row"><p>${escape(rule.category)} · ${rule.enabled ? "Ativa" : "Desativada"}</p>
+      <label for="rule-${rule.id}">Texto da regra</label>
+      <textarea id="rule-${rule.id}" maxlength="4000">${escape(rule.text)}</textarea>
+      <div class="actions">${button("Salvar edição", "edit-rule", `data-id="${rule.id}"`)}
+      ${button(rule.enabled ? "Desativar" : "Ativar", "toggle-rule", `data-id="${rule.id}" data-enable="${!rule.enabled}"`)}</div></div>`).join("") || "<p>Sem regras adicionais aprovadas.</p>"}
+      <label for="new-rule">Nova regra</label><textarea id="new-rule" maxlength="4000"></textarea>
+      <label for="rule-category">Escopo</label><select id="rule-category"><option value="preferência">Preferência permanente</option><option value="geral">Aprendizado geral</option></select>
+      ${button("Adicionar regra", "add-rule", "", "secondary")}</details>
+    <details><summary>Histórico da skill</summary>${skill.versions.slice().reverse().map((entry) =>
+      `<article class="rule-row"><h3>Versão ${entry.version}</h3><p>${escape(entry.reason)} · ${escape(localDate(entry.date))}</p>
+      ${entry.version !== skill.active.version ? `<div class="actions">
+        ${button("Comparar com atual", "compare-skill", `data-version="${entry.version}"`)}
+        ${button("Restaurar", "restore-skill", `data-version="${entry.version}"`)}</div>` : ""}</article>`).join("")}</details>
+    <details><summary>Importar ou copiar configuração de regras</summary>
+      <label for="skill-config">JSON das regras</label><textarea id="skill-config" rows="5">${escape(JSON.stringify({rules: skill.active.rules}, null, 2))}</textarea>
+      <div class="actions">${button("Copiar configuração", "copy-dom", 'data-element="skill-config"')}
+      ${button("Importar regras", "import-skill")}</div></details>
+    ${project?.proposals.some((entry) => entry.status === "pending") ?
+      `<details><summary>Sugestões pendentes do projeto aberto</summary>${project.proposals.filter((entry) => entry.status === "pending").map(proposalCard).join("")}</details>` : ""}
+    <div id="skill-compare" tabindex="-1"></div>`);
+  $("#skill-compare").compare = (number) => {
+    const container = $("#skill-compare");
+    const before = skill.versions.find((version) => version.version === number);
+    container.innerHTML = compareBody(ruleText(before), ruleText(skill.active));
+    container.focus();
+    container.scrollIntoView({block: "nearest"});
+  };
+}
+
+function settings() {
+  modal("settings", "Configurações", `<div class="rule-row">
+    <h3>Controle da instalação</h3><p>Proprietário do projeto no GitHub: <strong>gustavohbarreto</strong>.</p>
+    <p>Quem controla os arquivos e o diretório de dados do usuário do sistema operacional administra esta instalação local.</p>
+    <p>FFmpeg e FFprobe: ${runtime?.ffmpeg ? "disponíveis" : "indisponíveis"}.</p>
+    <div class="actions result-section">${button("Sair do Studio", "logout")}${button("Revogar sessões locais", "revoke", "", "ghost danger")}</div></div>
+    <div class="rule-row"><h3>ChatGPT</h3><p id="connection-detail">${escape(runtime?.chatgpt?.message || "Autenticação direta indisponível.")}</p>
+    <p>Para revisar externamente, abra um projeto analisado, copie o pacote e anexe apenas os arquivos que deseja compartilhar. Você escolhe a conta no ChatGPT.</p>
+    <div class="actions">${button("Conectar ChatGPT", "connect", 'disabled aria-describedby="connection-detail"')}
+      ${project?.analysis ? button("Preparar revisão externa", "external") : ""}</div></div>`);
+}
+
+function external() {
+  try { reviewContext = JSON.parse(localStorage.getItem("studio:review:" + project.id)); }
+  catch { reviewContext = null; }
+  modal("external", "Revisão visual externa", `<p>Selecione os prompts que podem mudar. Copie o pacote para uma conversa na conta ChatGPT que escolher.
+    Anexe a grade ou descompacte os lotes e envie as imagens em ordem. Inclua os três quadros principais, a referência
+    do personagem e o material de comparação que desejar compartilhar. Se fizer vários envios, confirme no ChatGPT
+    quando concluir os anexos.</p>
+    <div class="actions result-section">${download("Baixar lotes de revisão", "visual-batches")}
+    ${download("Baixar grade", "grid")}
+    ${roles.slice(0, 3).map((role) => download(labels[role], "frame/" + project.selection[role])).join("")}
+    ${project.character ? download("Referência do personagem", "character") : ""}
+    ${(project.extra_references || []).map((item, index) => download("Referência " + (index + 1), "reference/" + item.id)).join("")}</div>
+    <label for="external-target">Prompts autorizados</label>
+    <select id="external-target" multiple>${roleButtons(currentRoles())}</select>
+    <p class="muted">Seleção vazia inclui os quatro prompts. Verifique o texto e os arquivos antes de compartilhar.</p>
+    <div class="actions result-section">${button("Copiar pacote de revisão", "copy-packet", "", "secondary")}</div>
+    <label for="external-response">JSON retornado pela revisão</label>
+    <textarea id="external-response" rows="7" spellcheck="false"></textarea>
+    <div class="actions result-section">${button("Importar revisão", "import-review", "", "primary")}</div>`);
+}
+
+async function clipboard(value) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(value);
+      notify("Texto completo copiado.");
+      return;
+    } catch {
+      // Clipboard permission can be disabled in browser settings.
+    }
+  }
+  const field = document.createElement("textarea");
+  field.value = value;
+  const root = $("#modal").open ? $("#modal-body") : document.body;
+  root.append(field);
+  field.select();
+  if (document.execCommand("copy")) {
+    field.remove();
+    notify("Texto completo copiado.");
+  } else {
+    notify("Use Ctrl+C ou ⌘C para copiar o texto selecionado.");
+  }
+}
+
+async function newProject(name = "") {
+  reviewContext = null;
+  const created = await request("/api/projects", "POST", {name});
+  display(created);
+  return created;
+}
+
+async function upload(file, kind, projectId) {
+  if (!file) return;
+  if (uploading) throw new Error("Aguarde o envio em andamento.");
+  uploading = true;
+  renderProgress();
+  try {
+    const item = projectId ? {id: projectId} : project && !(kind === "video" && project.analysis) ?
+      project : await newProject(kind === "video" ? file.name.slice(0, 120) : "");
+    const response = await fetch(base(item) + "/upload/" + kind, {
+      method: "POST", headers: {"X-Studio-Request": "1", "X-Filename": encodeURIComponent(file.name)},
+      body: file,
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Falha no envio do arquivo.");
+    if (kind !== "comparison" && project?.id === item.id) display(data);
+    notify("Arquivo recebido.");
+    return data;
+  } finally {
+    uploading = false;
+    renderProgress();
+  }
+}
+
+async function mutate(path, body, method = "POST") {
+  const id = project.id;
+  const item = await request(base() + path, method, body);
+  if (project?.id === id) display(item);
+  return item;
+}
+
+const selected = (selector) => [...$(selector).selectedOptions].map((option) => option.value);
+const closeDialog = () => $("#modal").close();
+const actionHandlers = {
+  "pick-video": () => $("#source-input").click(),
+  "pick-character": () => $("#character-input").click(),
+  "pick-references": () => $("#reference-input").click(),
+  "remove-reference": ({id}) => mutate("/upload/reference/" + id, undefined, "DELETE"),
+  async "save-intent"() {
+    await mutate("/intent", {intent: $("#desired-changes").value}, "PATCH");
+    notify("Alterações desejadas salvas.");
+  },
+  "remove-video": () => mutate("/upload/video", undefined, "DELETE"),
+  "remove-character": () => mutate("/upload/character", undefined, "DELETE"),
+  async new() {
+    modal("new", "Novo projeto", `<label for="project-name">Nome do projeto</label>
+      <input id="project-name" maxlength="120" autocomplete="off">
+      <div class="actions result-section">${button("Criar projeto", "create", "", "primary")}</div>`);
+  },
+  async create() { await newProject($("#project-name").value); closeDialog(); },
+  async analyze() {
+    const id = project.id;
+    const value = $("#desired-changes").value.trim();
+    if (value !== (project.intent || "")) await mutate("/intent", {intent: value}, "PATCH");
+    if (project?.id === id) await mutate("/analyze");
+  },
+  cancel: () => mutate("/cancel"),
+  history,
+  skill: skillEditor,
+  settings,
+  pair: () => pair($("#access-code").value),
+  revoke() {
+    const message = runtime?.workspace === "local"
+      ? "O Studio encerrará as sessões da instalação pessoal e criará um novo código de acesso."
+      : "O Studio encerrará todas as sessões deste espaço de trabalho.";
+    modal("revoke", "Revogar sessões locais", `<p>${message}</p>
+      <div class="actions result-section">${button("Cancelar", "settings")}${button("Confirmar revogação", "revoke-all", "", "ghost danger")}</div>`);
+  },
+  async logout() {
+    await request("/api/session/logout", "POST");
+    showAccess(false);
+  },
+  async "revoke-all"() {
+    await request("/api/session/revoke", "POST");
+    showAccess(false);
+    notify("As sessões deste espaço de trabalho foram revogadas.");
+  },
+  close: closeDialog,
+  async "open-project"({id}) { display(await request("/api/projects/" + id)); closeDialog(); },
+  async rename({id}) {
+    const item = await request("/api/projects/" + id);
+    modal("rename", "Renomear projeto", `<label for="rename-value">Nome</label><input id="rename-value" maxlength="120" value="${escape(item.name)}">
+      <div class="actions result-section">${button("Salvar nome", "save-name", `data-id="${id}"`, "primary")}</div>`);
+  },
+  async "save-name"({id}) {
+    const item = await request("/api/projects/" + id, "PATCH", {name: $("#rename-value").value});
+    if (project?.id === id) display(item);
+    await history();
+  },
+  async duplicate({id}) {
+    display(await request("/api/projects/" + id + "/duplicate", "POST", {}));
+    closeDialog();
+    notify("Projeto duplicado.");
+  },
+  delete({id}) {
+    modal("delete", "Excluir projeto", `<p>Essa ação remove o vídeo, os quadros e o histórico da cópia local deste projeto.</p>
+      <div class="actions result-section">${button("Cancelar", "history")}${button("Confirmar exclusão", "confirm-delete", `data-id="${id}"`, "ghost danger")}</div>`);
+  },
+  async "confirm-delete"({id}) {
+    await request("/api/projects/" + id, "DELETE");
+    if (project?.id === id) display(null);
+    await history();
+  },
+  view: ({index}) => frameModal(Number(index)),
+  previous() { framePosition--; showFrame(); },
+  next() { framePosition++; showFrame(); },
+  zoom() { $(".frame-view", $("#modal-body")).classList.toggle("zoomed"); },
+  timeline,
+  inspect: () => inspect(Number($("#timeline-index").value)),
+  async "select-frame"() {
+    const [role, slot] = $("#frame-target").value.split(":");
+    await mutate("/selection", {index: Number($("#timeline-index").value), role, slot: Number(slot)});
+    closeDialog();
+    notify("Quadro atualizado.");
+  },
+  async regenerate() { await mutate("/generate", {roles: project.stale}); notify("Prompts afetados regenerados."); },
+  "copy-prompt": ({role}) => clipboard(active(role).body),
+  "copy-version": ({role, number}) => clipboard(project.prompts[role].versions.find((v) => v.number === Number(number)).body),
+  "copy-dom": ({element}) => clipboard($("#" + element).value ?? $("#" + element).textContent),
+  versions: ({role}) => versions(role),
+  async "version-decision"({role, number, decision}) {
+    await mutate("/prompt/" + role, {version: Number(number), decision});
+    versions(role);
+  },
+  compare({role, number}) {
+    const index = Number(number) - 1;
+    const list = project.prompts[role].versions;
+    modal("compare", `${title[role]} · v${index} e v${index + 1}`,
+      button("Voltar às versões", "versions", `data-role="${role}"`) + compareBody(list[index - 1].body, list[index].body));
+  },
+  target({role}) {
+    for (const option of $("#review-target").options) option.selected = option.value === role;
+    $("#review-message").focus();
+  },
+  async correct() {
+    const message = $("#review-message").value;
+    const attachment = $("#review-attachment").files[0];
+    const proposed = $("#proposal-text").value;
+    const roles = selected("#review-target");
+    if (!message.trim()) throw new Error("Descreva o que precisa ser corrigido.");
+    const id = project.id;
+    let attachmentId = null;
+    if (attachment) attachmentId = (await upload(attachment, "comparison", id)).comparisons.at(-1).id;
+    const item = await request(base({id}) + "/correction", "POST", {message, roles, attachment: attachmentId, proposed});
+    if (project?.id === id) {
+      $("#review-message").value = "";
+      $("#proposal-text").value = "";
+      for (const option of $("#review-target").options) option.selected = false;
+      display(item);
+    }
+    notify("Correção registrada.");
+  },
+  async proposal({id, decision}) {
+    await mutate("/proposal", {id, decision});
+    if (dialogName === "skill" && $("#modal").open) await skillEditor();
+    notify("Decisão registrada.");
+  },
+  async "add-rule"() {
+    await request("/api/skill/rule", "POST", {text: $("#new-rule").value, category: $("#rule-category").value});
+    await skillEditor();
+  },
+  async "edit-rule"({id}) {
+    await request("/api/skill/rule", "POST", {id, text: $("#rule-" + id).value});
+    await skillEditor();
+  },
+  async "toggle-rule"({id, enable}) {
+    await request("/api/skill/rule", "POST", {id, enabled: enable === "true"});
+    await skillEditor();
+  },
+  async "restore-skill"({version}) {
+    await request("/api/skill/restore", "POST", {version: Number(version)});
+    await skillEditor();
+  },
+  "compare-skill": ({version}) => $("#skill-compare").compare(Number(version)),
+  async "import-skill"() {
+    const config = JSON.parse($("#skill-config").value);
+    await request("/api/skill/import", "POST", config);
+    await skillEditor();
+  },
+  external,
+  async "copy-packet"() {
+    const target = selected("#external-target");
+    const data = await request(base() + "/review-packet", "POST", {roles: target.length ? target : currentRoles()});
+    reviewContext = data.context;
+    localStorage.setItem("studio:review:" + project.id, JSON.stringify(reviewContext));
+    await clipboard(data.packet);
+  },
+  async "import-review"() {
+    if (!reviewContext) throw new Error("Copie o pacote de revisão antes de importar a resposta.");
+    const raw = $("#external-response").value.trim().replace(/^```(?:json)?\s*|\s*```$/gi, "");
+    const review = JSON.parse(raw);
+    await mutate("/import-review", {review, context: reviewContext});
+    localStorage.removeItem("studio:review:" + project.id);
+    closeDialog();
+    notify("Revisão externa importada.");
+  },
+};
+
+document.addEventListener("click", async (event) => {
+  const target = event.target.closest("[data-action]");
+  if (!target || target.disabled) return;
+  const handler = actionHandlers[target.dataset.action];
+  if (!handler) return;
+  try {
+    await handler(target.dataset);
+  } catch (error) {
+    notify(error.message);
+  }
+});
+
+document.addEventListener("input", (event) => {
+  if (event.target.id === "timeline-slider") $("#timeline-index").value = event.target.value;
+  if (event.target.id === "timeline-index") $("#timeline-slider").value = event.target.value;
+});
+document.addEventListener("dragover", (event) => {
+  const target = event.target.closest("#video-drop");
+  if (!target || !event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  target.classList.add("dragging");
+});
+document.addEventListener("dragleave", (event) => {
+  const target = event.target.closest("#video-drop");
+  if (target && !target.contains(event.relatedTarget)) target.classList.remove("dragging");
+});
+document.addEventListener("drop", (event) => {
+  const target = event.target.closest("#video-drop");
+  if (!target) return;
+  event.preventDefault();
+  target.classList.remove("dragging");
+  upload(event.dataTransfer.files[0], "video").catch((error) => notify(error.message));
+});
+for (const [input, kind] of [["#source-input", "video"], ["#character-input", "character"]]) {
+  $(input).addEventListener("change", (event) => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    upload(file, kind).catch((error) => notify(error.message));
+  });
+}
+
+$("#reference-input").addEventListener("change", async (event) => {
+  const files = [...event.target.files];
+  event.target.value = "";
+  try {
+    if (!files.length) return;
+    const id = project?.id || (await newProject()).id;
+    for (const file of files) await upload(file, "reference", id);
+  } catch (error) {
+    notify(error.message);
+  }
+});
+
+function showAccess(authorized) {
+  for (const node of [$(".topbar"), $("main"), $("footer")]) node.hidden = !authorized;
+  $("#pairing").hidden = authorized;
+  if (!authorized) {
+    clearTimeout(pollTimer);
+    if ($("#modal").open) closeDialog();
+    $("#modal-body").textContent = "";
+    reviewContext = null;
+    timelineFrame = null;
+    display(null, true, false);
+  }
+}
+
+async function pair(code) {
+  if (!code.trim()) throw new Error("Informe o código desta instalação.");
+  await openSession({code: code.trim()});
+}
+
+async function openSession(credential) {
+  await request("/api/session", "POST", credential);
+  $("#access-code").value = "";
+  await initialize();
+}
+
+async function initialize() {
+  try {
+    runtime = await request("/api/status");
+    const last = localStorage.getItem(lastProjectKey());
+    display(null);
+    if (last) {
+      try { display(await request("/api/projects/" + last)); } catch { display(null); }
+    }
+    $("#engine-status").classList.add(runtime.ffmpeg ? "good" : "bad");
+    $("#engine-status").innerHTML = `<span></span> FFmpeg ${runtime.ffmpeg ? "disponível" : "indisponível"}`;
+    $("#version").textContent = "v" + runtime.version;
+    renderProgress();
+    showAccess(true);
+  } catch (error) {
+    showAccess(false);
+    if (runtime !== null) notify(error.message);
+  }
+}
+
+const launchTicket = new URLSearchParams(location.hash.slice(1)).get("launch");
+if (launchTicket) {
+  window.history.replaceState(null, "", location.pathname + location.search);
+  openSession({ticket: launchTicket}).catch((error) => { showAccess(false); notify(error.message); });
+} else {
+  initialize();
+}
+$("#access-code").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") pair(event.target.value).catch((error) => notify(error.message));
+});

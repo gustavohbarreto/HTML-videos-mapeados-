@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Video Reconstruction Studio</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar" hidden>
+    <div class="top-inner">
+      <a class="brand" href="/" aria-label="Video Reconstruction Studio">
+        <span class="brand-mark" aria-hidden="true"><span></span></span>
+        <span>Video Reconstruction <strong>Studio</strong></span>
+        <small id="version">v1.0</small>
+      </a>
+      <nav aria-label="Navegação principal">
+        <button type="button" class="nav-button" data-action="history">Projetos</button>
+        <button type="button" class="nav-button" data-action="skill">Skill</button>
+        <button type="button" class="nav-button settings" data-action="settings" aria-label="Configurações">⚙︎</button>
+        <button type="button" class="connection" data-action="settings"><span></span> ChatGPT <b>·</b> <span id="connection-state">Desconectado</span></button>
+      </nav>
+    </div>
+  </header>
+  <section id="pairing" class="panel pairing" hidden aria-labelledby="pairing-title">
+    <div class="panel-header"><span class="brand-mark" aria-hidden="true"><span></span></span>
+      <div><h1 id="pairing-title">Abrir o Studio</h1><p>Video Reconstruction Studio</p></div></div>
+    <p>Use o código do seu espaço de trabalho. Na instalação pessoal, use o arquivo <code>access-code</code>
+      ou inicie o Studio com <code>./start.sh --open</code>.</p>
+    <label for="access-code">Código da instalação</label>
+    <input type="password" id="access-code" autocomplete="off" spellcheck="false">
+    <div class="actions result-section"><button type="button" class="button primary" data-action="pair">Acessar instalação</button></div>
+  </section>
+  <main hidden>
+    <div class="workspace-header">
+      <div>
+        <div class="section-path"><span>Studio</span><span aria-hidden="true">/</span><span id="project-label">Novo projeto</span></div>
+        <h1>Reconstrução de vídeo</h1>
+        <p>Analise uma gravação, extraia referências reais e prepare os prompts de reconstrução.</p>
+      </div>
+      <button class="button secondary" type="button" data-action="new"><span aria-hidden="true">＋</span> Novo projeto</button>
+    </div>
+    <div class="workflow" aria-label="Etapas do projeto">
+      <a href="#upload" data-step="upload" aria-current="step"><span>01</span> Vídeo fonte</a>
+      <a href="#references" data-step="analysis"><span>02</span> Análise e referências</a>
+      <a href="#prompts" data-step="prompts"><span>03</span> Prompts</a>
+      <a href="#corrections" data-step="review"><span>04</span> Revisão</a>
+    </div>
+    <section id="upload" class="workspace-grid" aria-label="Arquivos do projeto">
+      <article class="panel source-panel">
+        <div class="panel-header">
+          <div class="header-icon" aria-hidden="true">▣</div>
+          <div><h2>Vídeo fonte</h2><p>Arquivo utilizado para análise e extração de quadros.</p></div>
+        </div>
+        <div id="source-content"></div>
+        <label for="desired-changes">Alterações desejadas</label>
+        <textarea id="desired-changes" maxlength="4000" rows="3" placeholder="Descreva os personagens ou elementos que deseja substituir."></textarea>
+        <button class="button ghost" type="button" data-action="save-intent">Salvar alterações desejadas</button>
+        <div class="source-actions">
+          <div id="engine-status" class="engine"><span></span> Verificando FFmpeg</div>
+          <button type="button" class="button primary" id="analyze" data-action="analyze" disabled><span aria-hidden="true">▶</span> Analisar vídeo</button>
+        </div>
+      </article>
+      <aside class="sidebar">
+        <section class="panel character-panel">
+          <div class="panel-header">
+            <div class="header-icon" aria-hidden="true">◇</div>
+            <div><h2>Referência do personagem</h2><p>Imagem oficial da identidade visual.</p></div>
+          </div>
+          <div id="character-content"></div>
+          <div id="extra-references"></div>
+        </section>
+        <section class="panel process-panel">
+          <div class="panel-header">
+            <div class="header-icon" aria-hidden="true">≋</div>
+            <div><h2>Processamento</h2><p id="process-subtitle">Aguardando vídeo</p></div>
+          </div>
+          <div id="progress-state" aria-live="polite"></div>
+          <div class="local-note"><span aria-hidden="true">◈</span><p>A análise local mantém os arquivos neste dispositivo.</p></div>
+        </section>
+      </aside>
+    </section>
+    <div id="results"></div>
+  </main>
+  <footer hidden><span>Video Reconstruction Studio</span><span>Processamento local <span aria-hidden="true">·</span> Video Reconstruction Master</span></footer>
+  <input type="file" id="source-input" accept="video/*,.mkv,.avi,.m4v,.ts,.ogv" hidden>
+  <input type="file" id="character-input" accept="image/png,image/jpeg,image/webp" hidden>
+  <input type="file" id="reference-input" accept="image/png,image/jpeg,image/webp" multiple hidden>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+  <dialog id="modal" aria-labelledby="modal-title">
+    <div class="modal-header">
+      <h2 id="modal-title"></h2>
+      <button type="button" class="icon-button" data-action="close" aria-label="Fechar janela">×</button>
+    </div>
+    <div id="modal-body"></div>
+  </dialog>
+</body>
+</html>
