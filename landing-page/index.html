@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Conheça o Video Reconstruction Studio, um projeto em desenvolvimento para analisar vídeos, extrair quadros originais e elaborar prompts de reconstrução visual.">
+  <meta name="theme-color" content="#f8f7f3">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="pt_BR">
+  <meta property="og:title" content="Video Reconstruction Studio">
+  <meta property="og:description" content="Análise de vídeo, quadros originais e prompts de reconstrução visual.">
+  <title>Video Reconstruction Studio — Análise de vídeo e reconstrução visual</title>
+  <link rel="icon" href="./assets/favicon.png" type="image/png">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#conteudo">Ir para o conteúdo</a>
+  <header class="top">
+    <div class="shell masthead">
+      <a class="brand" href="#inicio">
+        <span class="brand-icon" aria-hidden="true"><i></i></span>
+        <span>Video Reconstruction<br><strong>Studio</strong></span>
+      </a>
+      <nav aria-label="Navegação principal">
+        <a href="#metodo">O processo</a>
+        <a href="#skill">A skill</a>
+        <a href="#integracao">Integração</a>
+      </nav>
+      <a class="repo-link" href="https://github.com/gustavohbarreto/HTML-videos-mapeados-">GitHub <span class="arrow-out" aria-hidden="true"></span></a>
+    </div>
+  </header>
+
+  <main id="conteudo">
+    <section class="shell hero" id="inicio" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="status"><span></span> Projeto em desenvolvimento</p>
+        <h1 id="hero-title">Cada segundo,<br><em>em detalhes.</em></h1>
+        <p class="lead">O Video Reconstruction Studio analisa vídeos, extrai quadros originais e transforma evidências visuais em prompts de reconstrução.</p>
+        <div class="hero-actions">
+          <a class="action action-primary" href="#metodo">Explorar o processo <span aria-hidden="true">↓</span></a>
+          <a class="text-action" href="#skill">Conhecer a skill <span aria-hidden="true">↓</span></a>
+        </div>
+      </div>
+
+      <figure class="demo">
+        <div class="viewer">
+          <div class="viewer-top">
+            <span><i aria-hidden="true"></i> Inspeção de quadros</span>
+            <span class="mono">960 × 540 px</span>
+          </div>
+          <div class="view-image">
+            <img id="preview" src="./assets/frame-02.webp" width="960" height="540" fetchpriority="high" alt="Quadro com uma flor vermelha entre folhas verdes, aos 2,002 segundos.">
+            <span class="reticle" aria-hidden="true"></span>
+            <span class="frame-id mono" id="current-frame" aria-live="polite">F.060 · 00:02.002</span>
+          </div>
+          <div class="viewer-bottom">
+            <div class="strip" role="group" aria-label="Selecionar quadro da amostra">
+              <button type="button" data-frame="15" data-time="00:00.501" data-alt="Quadro com uma flor vermelha entre folhas verdes, aos 0,501 segundos." aria-pressed="false">
+                <img src="./assets/frame-01.webp" width="960" height="540" alt=""><span>00:00.501</span>
+              </button>
+              <button type="button" data-frame="60" data-time="00:02.002" data-alt="Quadro com uma flor vermelha entre folhas verdes, aos 2,002 segundos." aria-pressed="true">
+                <img src="./assets/frame-02.webp" width="960" height="540" alt=""><span>00:02.002</span>
+              </button>
+              <button type="button" data-frame="120" data-time="00:04.004" data-alt="Quadro com uma flor vermelha entre folhas verdes, aos 4,004 segundos." aria-pressed="false">
+                <img src="./assets/frame-03.webp" width="960" height="540" alt=""><span>00:04.004</span>
+              </button>
+            </div>
+            <span class="viewer-label mono">Linha do tempo</span>
+          </div>
+        </div>
+        <figcaption><span aria-hidden="true">●</span> Demonstração com quadros de um vídeo público, extraídos via FFmpeg.</figcaption>
+      </figure>
+    </section>
+
+    <section class="shell method" id="metodo" aria-labelledby="method-title">
+      <div class="section-head">
+        <p class="eyebrow">O processo</p>
+        <h2 id="method-title">Do vídeo ao prompt.</h2>
+        <p>Use as medições e os quadros da gravação para orientar uma reconstrução fiel ao movimento, à luz e ao enquadramento.</p>
+      </div>
+      <ol class="steps">
+        <li><span class="step-number" aria-hidden="true"></span><h3>Análise técnica</h3><p>O Studio lê duração, resolução e timestamps com FFmpeg e FFprobe. As medições locais ajudam a identificar mudanças de movimento e luz.</p></li>
+        <li><span class="step-number" aria-hidden="true"></span><h3>Quadros originais</h3><p>Inspecione as três referências principais na linha do tempo, ajuste a seleção e baixe os PNGs ou uma grade cronológica de até 12 quadros.</p></li>
+        <li><span class="step-number" aria-hidden="true"></span><h3>Prompts completos</h3><p>Descreva a alteração desejada e adicione referências. Revise, copie e compare versões dos prompts na interface para usá-los na ferramenta externa de sua escolha.</p></li>
+      </ol>
+    </section>
+
+    <div class="shell feature-grid">
+      <section class="feature skill" id="skill" aria-labelledby="skill-title">
+        <p class="eyebrow">Protocolo de análise</p>
+        <h2 id="skill-title">Video Reconstruction Master</h2>
+        <p>A skill organiza a inspeção de composição, movimento, iluminação e continuidade. O protocolo integral acompanha os pacotes de revisão. Regras novas passam por aprovação e ficam registradas no histórico.</p>
+      </section>
+
+      <section class="feature integration" id="integracao" aria-labelledby="integration-title">
+        <p class="status"><span></span> Pendente de aprovação</p>
+        <h2 id="integration-title">Sign in with ChatGPT</h2>
+        <p>A integração oficial está planejada para análise visual e revisão de prompts com autorização individual. Enquanto a aprovação está pendente, a revisão manual permite compartilhar somente os quadros escolhidos e importar o resultado.</p>
+        <a class="text-action" href="https://developers.openai.com/siwc/website">Sobre a integração oficial <span class="arrow-out" aria-hidden="true"></span></a>
+      </section>
+    </div>
+  </main>
+
+  <footer class="shell footer">
+    <a class="brand" href="#inicio"><span class="brand-icon" aria-hidden="true"><i></i></span><span>Video Reconstruction Studio</span></a>
+    <a class="text-action" href="https://github.com/gustavohbarreto/HTML-videos-mapeados-">Repositório do projeto <span class="arrow-out" aria-hidden="true"></span></a>
+  </footer>
+</body>
+</html>
