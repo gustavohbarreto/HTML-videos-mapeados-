@@ -3,7 +3,7 @@
 import json
 from zipfile import ZipFile
 
-from .media import thumbnail
+from .media import extract, frame_path, thumbnail
 from .storage import ROLES
 
 BATCH_SIZE = 5
@@ -39,3 +39,16 @@ def write_visual_archive(path, folder, manifest):
         for batch in manifest["batches"]:
             for image in batch["images"]:
                 archive.write(thumbnail(folder, image["index"]), image["file"])
+
+
+
+def write_dense_archive(path, source, meta, frames):
+    extract(source, meta, path.parent, [frame["index"] for frame in frames], max_edge=960)
+    with ZipFile(path, "w") as archive:
+        entries = []
+        for frame in frames:
+            index, time = frame["index"], frame["time"]
+            name = f"quadro-{index:06}_{time}s.png"
+            archive.write(frame_path(path.parent, index), name)
+            entries.append({"index": index, "time": time, "file": name})
+        archive.writestr("manifesto.json", json.dumps({"frames": entries, "maximum_edge": 960}, indent=2))

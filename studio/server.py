@@ -15,10 +15,10 @@ from concurrent.futures import ThreadPoolExecutor
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import RLock, Thread
+from threading import BoundedSemaphore, RLock, Thread
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import media, prompts, visual
+from . import evidence, media, prompts, visual
 from .accounts import Accounts, SESSION_SECONDS
 from .projects import Conflict, Projects, text, validate_targets
 from .storage import MEDIA, ROLES, ROOT, Store, identifier
@@ -43,6 +43,7 @@ class StudioServer(ThreadingHTTPServer):
             self.workspaces = {}
             self.workspace_lock = RLock()
             self.executor = ThreadPoolExecutor(max_workers=1)
+            self.sample_slot = BoundedSemaphore(1)
             self.projects = Projects(self.store, self.executor)
         except Exception:
             self.server_close()
@@ -273,8 +274,8 @@ class Handler(BaseHTTPRequestHandler):
             if action[:1] == ["asset"]:
                 return self.asset(project, action[1:], query)
             return self.error(404, "Rota não encontrada.")
-        if method == "POST" and action == ["analyze"]:
-            return self.deliver(projects.enqueue(project_id), 202)
+        if method == "POST" and action in (["analyze"], ["remeasure"]):
+            return self.deliver(projects.enqueue(project_id, remeasure=action == ["remeasure"]), 202)
         if method == "POST" and action == ["cancel"]:
             return self.deliver(projects.cancel(project_id), 202)
         body = self.body() if method in {"POST", "PATCH"} else {}
@@ -315,6 +316,19 @@ class Handler(BaseHTTPRequestHandler):
             if action == ["frame"]:
                 return self.deliver(projects.frame(project, index))
             projects.choose(project, index, body.get("role"), body.get("slot"))
+        elif action == ["reselect"]:
+            projects.refresh_selection(project)
+        elif action == ["evidence"]:
+            projects.update_evidence(project, body, "user")
+        elif action == ["edit-prompt"]:
+            role = body.get("role")
+            if role not in ROLES:
+                raise ValueError("Selecione o prompt que deseja editar.")
+            value = text(body.get("body"), 240_000)
+            if not value:
+                raise ValueError("O prompt não pode ficar vazio.")
+            prompts.validate_body(project, role, value)
+            prompts.add_version(project, role, value, "Edição manual", source="edited")
         elif action == ["generate"]:
             roles = validate_targets(body.get("roles", project["stale"] or list(ROLES)))
             if not roles:
@@ -342,6 +356,7 @@ class Handler(BaseHTTPRequestHandler):
             packet = projects.contextual(project, lambda: prompts.review_packet(project, skill, roles))
             context = {"project_id": project["id"], "selection": project["selection"],
                        "skill_version": skill["active"]["version"],
+                       "evidence_version": project.get("evidence_version", 0),
                        "targets": roles, "revision": {role: prompts.current(project, role)["number"]
                                                      for role in roles}}
             return self.deliver({"packet": packet, "context": context})
@@ -439,6 +454,23 @@ class Handler(BaseHTTPRequestHandler):
                 name = item["file"]
         elif route in (["grid"], ["archive"]):
             name = project.get(route[0])
+        elif route == ["dense-sample"]:
+            if not self.server.sample_slot.acquire(blocking=False):
+                raise Conflict("Aguarde a conclusão do outro lote de amostras.")
+            try:
+                with tempfile.TemporaryDirectory(dir=self.store.root) as directory:
+                    path = Path(directory) / "amostra-de-intervalo.zip"
+                    start, end = (query.get(key, [""])[0] for key in ("start", "end"))
+                    count = int(query.get("count", ["12"])[0])
+                    with self.store.lock:
+                        current = self.store.load(project["id"])
+                        self.projects.idle(current)
+                        measured = self.projects.full(current)
+                        frames = evidence.sample(measured["frames"], start, end, count)
+                        visual.write_dense_archive(path, folder / current["source"]["file"], measured["meta"], frames)
+                    return self.file(path, path.name)
+            finally:
+                self.server.sample_slot.release()
         elif route == ["visual-batches"]:
             store = self.store
             with tempfile.TemporaryDirectory(dir=store.root) as directory:

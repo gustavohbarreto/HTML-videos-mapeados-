@@ -106,8 +106,11 @@ class Integration(unittest.TestCase):
         self.assertEqual((state["selection"]["initial"], state["selection"]["final"]), (0, 35))
         full = self.call(route + "/timeline?limit=250")["frames"]
         self.assertEqual(len(full), 36)
-        score = lambda i: full[i]["departure"] + full[i]["motion"] * .65 + 10 * full[i]["cut"]
-        self.assertEqual(state["selection"]["peak"], max(range(1, 35), key=score))
+        candidate = state["analysis"]["candidates"][0]
+        self.assertEqual(candidate["index"], state["selection"]["peak"])
+        self.assertEqual(candidate["time"], full[candidate["index"]]["time"])
+        self.assertNotIn("evidence", state)
+        self.assertIn("SEMANTIC EVIDENCE PENDING", prompts.current(state, "peak")["body"])
         grid = state["selection"]["grid"]
         self.assertEqual(grid, sorted(set(grid)))
         self.assertEqual(len(grid), 12)
@@ -244,6 +247,92 @@ class Integration(unittest.TestCase):
         self.call(route + "/import-review", "POST",
                   {"review": response, "context": packet["context"]}, status=409)
 
+    def test_semantic_events_interval_and_version_invariants(self):
+        route = self.create()
+        self.attach(route, "video", self.video.name, self.video.read_bytes())
+        state = self.analyze(route)
+        anchor = state["selection"]["peak"]
+        peak = state["references"][str(anchor)]
+        self.assertIn("OPENING STATE", prompts.current(state, "initial")["body"])
+        self.assertIn("INTERMEDIATE STATE", prompts.current(state, "peak")["body"])
+        self.assertIn("CLOSING STATE", prompts.current(state, "final")["body"])
+        self.assertIn("MEASURED TIMELINE", prompts.current(state, "video")["body"])
+        self.assertIn("Regional luma", prompts.current(state, "peak")["body"])
+        archive_path = route + "/asset/dense-sample?start=0.250&end=1.000&count=10"
+        dense = self.call(archive_path)
+        self.call(archive_path, status=401, authorized=False)
+        with zipfile.ZipFile(io.BytesIO(dense)) as archive:
+            manifest = json.loads(archive.read("manifesto.json"))
+            frames = manifest["frames"]
+            self.assertEqual(len(frames), 10)
+            self.assertEqual(frames[0]["index"], 5)
+            self.assertEqual(frames[-1]["index"], 18)
+            self.assertEqual(frames[0]["time"], "0.277778")
+            self.assertEqual(frames[-1]["time"], "1.000000")
+            with Image.open(io.BytesIO(archive.read(frames[0]["file"]))) as frame:
+                self.assertEqual(frame.size, (320, 180))
+        self.call(route + "/asset/dense-sample?start=1.0&end=0.4", status=400)
+        packet = self.call(route + "/review-packet", "POST", {"roles": ["peak", "video"]})
+        data = {"events": [{"id": "hold", "kind": "pose", "element": "Synthetic marker",
+                            "description": "The marker stays slightly right of center.",
+                            "start_frame": anchor, "end_frame": anchor,
+                            "evidence_frames": [anchor], "confidence": "high"}],
+                "continuity": [{"id": "hidden", "visibility": "partial", "element": "Marker edge",
+                                "description": "Partial silhouette", "start_frame": anchor,
+                                "end_frame": anchor, "evidence_frames": [anchor], "needs_review": True}],
+                "frame_observations": [{"id": "light", "frame": anchor, "confidence": "high",
+                                        "lighting": "The bright region is below the marker."}],
+                "sample_requests": [{"reason": "Confirm the boundary", "start_frame": 10, "end_frame": 20}],
+                "peak_recommendation": {"frame": 21, "reason": "Review this alternative pose."}}
+        invalid = {**data, "events": [{**data["events"][0], "evidence_frames": [anchor, 36]}]}
+        self.call(route + "/import-review", "POST", {"context": packet["context"], "review": {
+            "diagnostic": "Synthetic observed facts", "semantic": invalid}}, status=400)
+        self.assertNotIn("evidence", self.call(route))
+        imported = self.call(route + "/import-review", "POST", {"context": packet["context"], "review": {
+            "diagnostic": "Synthetic observed facts", "semantic": data}})
+        self.assertEqual(imported["evidence"]["events"][0]["start_time"], peak["time"])
+        self.assertEqual(imported["evidence"]["source"], "external")
+        self.assertEqual(imported["selection"]["peak"], anchor)
+        self.assertEqual(imported["evidence"]["peak_recommendation"]["frame"], 21)
+        self.assertEqual(imported["stale"], ["peak", "video"])
+        rebuilt = self.call(route + "/generate", "POST", {"roles": imported["stale"]})
+        prompt = prompts.current(rebuilt, "peak")
+        self.assertIn("The marker stays slightly right of center.", prompt["body"])
+        self.assertNotIn("Partial silhouette", prompt["body"])
+        self.assertIn("The bright region is below the marker.", prompt["body"])
+        self.assertCountEqual(prompt["audit"]["evidence_ids"], ["hold", "light"])
+        self.assertEqual(prompts.current(rebuilt, "initial")["number"], 1)
+        edited = self.call(route + "/edit-prompt", "POST", {"role": "peak", "body": prompt["body"] + "\nCustom detail."})
+        self.assertEqual(prompts.current(edited, "peak")["source"], "edited")
+        fixed = self.call(route + "/correction", "POST", {"message": "Refine the edge", "roles": ["peak"]})
+        self.assertIn("Custom detail.", prompts.current(fixed, "peak")["body"])
+        self.assertEqual(len(fixed["prompts"]["peak"]["versions"]), 4)
+        changed = self.call(route + "/evidence", "POST", {"events": [
+            {**data["events"][0], "description": "The marker has shifted."}]})
+        self.assertEqual(changed["evidence_history"][0]["events"][0]["id"], "hold")
+        self.assertEqual(changed["stale"], ["peak", "video"])
+
+    def test_remeasurement_preserves_confirmed_references_and_history(self):
+        route = self.create()
+        self.attach(route, "video", self.video.name, self.video.read_bytes())
+        old = self.analyze(route)
+        self.call(route + "/selection", "POST", {"index": 4, "role": "peak"})
+        state = self.call(route + "/generate", "POST", {"roles": ["peak", "video"]})
+        self.call(route + "/remeasure", "POST", status=202)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            current = self.call(route)
+            if current["status"] in {"complete", "failed"}:
+                break
+            time.sleep(.08)
+        self.assertEqual(current["status"], "complete", current["error"])
+        self.assertEqual(current["selection"]["peak"], 4)
+        self.assertIn(4, current["selection"]["grid"])
+        self.assertEqual(current["confirmed_references"]["peak"], 4)
+        self.assertEqual(current["prompts"]["peak"], state["prompts"]["peak"])
+        self.assertIn("peak", current["stale"])
+        self.assertEqual(current["analysis"]["meta"], old["analysis"]["meta"])
+
     def test_vfr_and_short_clips(self):
         variable = self.root / "variable.mkv"
         media.run(["ffmpeg", "-v", "error", "-f", "lavfi",
@@ -335,6 +424,8 @@ class Integration(unittest.TestCase):
         self.call(first_route, status=404)
         self.call(first_route + "/asset/source", status=404)
         self.call(first_route + "/asset/visual-batches", status=404)
+        self.call(first_route + "/asset/character", status=404)
+        self.call(first_route + "/asset/dense-sample?start=0&end=1", status=404)
         self.call(first_route, "DELETE", status=404)
         self.attach(first_route, "video", self.video.name, self.video.read_bytes(), status=404)
         self.call("/api/session/revoke", "POST")

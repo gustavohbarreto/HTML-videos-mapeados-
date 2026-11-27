@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-from . import media, prompts
+from . import evidence, media, prompts, selection
 from .storage import ROLES, now, read, write
 
 BUSY = {"queued", "running"}
@@ -16,9 +16,11 @@ STAGES = {
     "probe": "Verificando formato, faixas e timestamps",
     "measure": "Medindo mudanças visuais em todos os quadros",
     "audio": "Medindo níveis da faixa de áudio",
+    "consolidate": "Consolidando evidências computacionais",
     "extract": "Extraindo referências em resolução original",
     "grid": "Construindo grade cronológica",
-    "prompts": "Construindo e validando prompts locais",
+    "prompts": "Construindo prompts preliminares",
+    "audit": "Auditando referências e restrições técnicas",
     "done": "Análise local concluída",
 }
 
@@ -96,6 +98,7 @@ class Projects:
             else:
                 filename = f"{kind}-{media_id}.png"
                 item = {"id": media_id, "kind": "image", "name": name, "file": filename,
+                        "size": upload.stat().st_size,
                         **media.image_reference(upload, folder / filename)}
             obsolete = None
             if kind == "video":
@@ -148,7 +151,7 @@ class Projects:
         (self.store.folder(project["id"]) / previous["file"]).unlink(missing_ok=True)
         return project
 
-    def enqueue(self, project_id):
+    def enqueue(self, project_id, *, remeasure=False):
         with self.store.lock:
             project = self.store.load(project_id)
             self.idle(project)
@@ -156,13 +159,13 @@ class Projects:
                 raise ValueError("Selecione um vídeo antes de analisar.")
             if not media.tools_available():
                 raise media.MediaError("Instale FFmpeg e FFprobe antes de iniciar a análise.")
-            if project["status"] == "complete":
+            if project["status"] == "complete" and not remeasure:
                 return project
             stop = Event()
             self.jobs[project_id] = stop
             project.update(status="queued", stage="Na fila de processamento", progress=None, error=None)
             self.store.save(project)
-            self.executor.submit(self.process, project_id, stop)
+            self.executor.submit(self.process, project_id, stop, remeasure)
             return project
 
     def cancel(self, project_id):
@@ -172,7 +175,7 @@ class Projects:
                 stop.set()
             return self.store.load(project_id)
 
-    def process(self, project_id, stop):
+    def process(self, project_id, stop, remeasure=False):
         def progress(stage, done=None, total=None):
             if stop.is_set():
                 raise media.Cancelled
@@ -187,7 +190,8 @@ class Projects:
         try:
             if stop.is_set():
                 raise media.Cancelled
-            source = self.store.load(project_id)["source"]
+            previous = self.store.load(project_id)
+            source = previous["source"]
             input_path = folder / source["file"]
             if checkpoint.exists():
                 analysis = read(checkpoint)
@@ -197,24 +201,38 @@ class Projects:
                     analysis = None
             else:
                 analysis = None
+            if analysis is not None and (remeasure or "candidates" not in analysis):
+                analysis = None
             if analysis is None:
                 analysis = media.analyze(input_path, stop, progress)
                 analysis["source_id"] = source["id"]
                 write(checkpoint, analysis)
-            selection = copy.deepcopy(analysis["selection"])
+            selected = copy.deepcopy(analysis["selection"])
             frames = analysis["frames"]
+            if previous["selection"]:
+                selected = self.revised_selection(previous, frames, selected)
             progress("extract")
-            media.extract(input_path, analysis["meta"], folder, selection["grid"], stop)
+            media.extract(input_path, analysis["meta"], folder, selected["grid"], stop)
             progress("grid")
-            grid = media.make_grid(folder, frames, selection["grid"])
-            archive = media.make_zip(folder, frames, selection["grid"])
+            grid = media.make_grid(folder, frames, selected["grid"])
+            archive = media.make_zip(folder, frames, selected["grid"])
             progress("prompts")
             with self.store.lock:
                 if stop.is_set():
                     raise media.Cancelled
                 project = self.store.load(project_id)
-                project.update(analysis=analysis, selection=selection, grid=grid, archive=archive)
-                prompts.generate(project, self.store.skill(), ROLES, "Análise local inicial")
+                project.update(analysis=analysis, selection=selected, grid=grid, archive=archive)
+                if not previous["prompts"]:
+                    prompts.generate(project, self.store.skill(), ROLES, "Análise local inicial")
+                else:
+                    self.mark_stale(project, [
+                        role for role in ROLES if (
+                            prompts.current(project, role)["source"] == "local" or
+                            prompts.current(project, role).get("reference") != prompts.reference_signature(project, role)
+                        )
+                    ])
+                progress("audit")
+                self.audit(project, folder)
                 project["analysis"] = {key: value for key, value in analysis.items() if key != "frames"}
                 self.referenced_frames(project, frames)
                 project.update(status="complete", stage=STAGES["done"], progress=None, error=None)
@@ -236,7 +254,77 @@ class Projects:
                 self.store.save(project)
         finally:
             with self.store.lock:
-                self.jobs.pop(project_id, None)
+                if self.jobs.get(project_id) is stop:
+                    self.jobs.pop(project_id, None)
+
+    def audit(self, project, folder):
+        frames = project["analysis"]["frames"]
+        selected = project["selection"]
+        anchors = {selected[role] for role in ROLES[:3]}
+        grid = selected["grid"]
+        if (grid != sorted(set(grid)) or not anchors.issubset(grid) or
+                any(not 0 <= index < len(frames) or not media.frame_path(folder, index).is_file()
+                    for index in grid)):
+            raise media.MediaError("A auditoria da grade encontrou referências ausentes.")
+        if ("video" not in project["stale"] and
+                prompts.parameters(project["analysis"]["meta"]) not in prompts.current(project, "video")["body"]):
+            raise media.MediaError("O prompt mestre diverge dos metadados medidos.")
+
+    @staticmethod
+    def revised_selection(project, frames, proposed):
+        old = project["selection"]
+        manual = project.get("confirmed_references", {})
+        for role in ROLES[:3]:
+            if role in manual:
+                proposed[role] = old[role]
+        if not proposed["initial"] <= proposed["peak"] <= proposed["final"] or (
+                len(frames) >= 3 and len({proposed[role] for role in ROLES[:3]}) < 3):
+            for role in ROLES[:3]:
+                proposed[role] = old[role]
+        pos, motion, _, signatures, *_ = selection.observations(frames)
+        proposed["grid"] = selection.balanced_grid(
+            pos, motion, [frame["cut"] for frame in frames], signatures,
+            [proposed[role] for role in ROLES[:3]],
+        )
+        return proposed
+
+    def refresh_selection(self, project):
+        analysis = self.full(project)
+        frames = analysis["frames"]
+        old = project["selection"]
+        proposed, candidates = selection.plan(frames)
+        proposed = self.revised_selection(project, frames, proposed)
+        affected = [role for role in ROLES[:3] if proposed[role] != old[role]]
+        if proposed != old:
+            affected.append("video")
+        folder = self.store.folder(project["id"])
+        media.extract(folder / project["source"]["file"], analysis["meta"], folder, proposed["grid"])
+        project.update(selection=proposed,
+                       grid=media.make_grid(folder, frames, proposed["grid"]),
+                       archive=media.make_zip(folder, frames, proposed["grid"]))
+        project["analysis"].update(candidates=candidates, signals=selection.signals(frames))
+        self.referenced_frames(project, frames)
+        self.mark_stale(project, affected)
+
+    @staticmethod
+    def mark_stale(project, roles):
+        project["stale"] = list(dict.fromkeys(project["stale"] + [
+            role for role in roles if role in project["prompts"]
+        ]))
+
+    def update_evidence(self, project, payload, source):
+        original = project.get("evidence") or {}
+        current = dict(original)
+        if not isinstance(payload, dict):
+            raise ValueError("A evidência deve ser um objeto JSON.")
+        current.update(payload)
+        normalized = evidence.parse(current, self.full(project)["frames"], source)
+        prior = {role: evidence.for_role(project, role) for role in ROLES}
+        if original:
+            project.setdefault("evidence_history", []).append(original)
+        project["evidence"] = normalized
+        project["evidence_version"] = project.get("evidence_version", 0) + 1
+        self.mark_stale(project, [role for role in ROLES if prior[role] != evidence.for_role(project, role)])
 
     def referenced_frames(self, project, frames):
         indices = project["selection"]["grid"] + [project["selection"][role] for role in ROLES[:3]]
@@ -253,30 +341,43 @@ class Projects:
     def choose(self, project, index, role, slot):
         frame = self.frame(project, index)
         selection = project["selection"]
+        before = list(selection["grid"])
+        anchors = {selection[key] for key in ROLES[:3]}
         if role == "grid":
             if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot < len(selection["grid"]):
                 raise ValueError("Posição da grade inválida.")
-            if index in selection["grid"] and selection["grid"][slot] != index:
+            replaced = selection["grid"][slot]
+            if replaced in anchors and index != replaced:
+                raise Conflict("Altere a referência principal antes de retirar seu quadro da grade.")
+            if index in selection["grid"] and replaced != index:
                 raise Conflict("Este quadro já está na grade.")
             selection["grid"][slot] = index
-            selection["grid"].sort()
-            analysis = self.full(project)
-            folder = self.store.folder(project["id"])
-            project["grid"] = media.make_grid(folder, analysis["frames"], selection["grid"])
-            project["archive"] = media.make_zip(folder, analysis["frames"], selection["grid"])
-            affected = ["video"]
+            affected = ["video"] if replaced != index else []
         elif role in ROLES[:3]:
             changed = {**selection, role: index}
             if not changed["initial"] <= changed["peak"] <= changed["final"]:
                 raise Conflict("Os três quadros devem manter a ordem inicial, intermediário e final.")
             if project["analysis"]["meta"]["frame_count"] >= 3 and len({changed[key] for key in ROLES[:3]}) < 3:
                 raise Conflict("Escolha três quadros distintos para as referências principais.")
+            original = selection[role]
             selection[role] = index
-            affected = [role, "video"]
+            project.setdefault("confirmed_references", {})[role] = index
+            if index not in before:
+                remaining = {selection[key] for key in ROLES[:3]}
+                eligible = [value for value in before if value not in remaining]
+                replace = original if original in eligible else min(eligible, key=lambda value: abs(value - index))
+                selection["grid"] = [index if value == replace else value for value in before]
+            affected = [role, "video"] if index != original else []
         else:
             raise ValueError("Escolha um destino para este quadro.")
+        selection["grid"].sort()
+        if selection["grid"] != before:
+            analysis = self.full(project)
+            folder = self.store.folder(project["id"])
+            project["grid"] = media.make_grid(folder, analysis["frames"], selection["grid"])
+            project["archive"] = media.make_zip(folder, analysis["frames"], selection["grid"])
         project["references"][str(index)] = frame
-        project["stale"] = list(dict.fromkeys(project["stale"] + affected))
+        self.mark_stale(project, affected)
         return project
 
     def compare(self, project, attachment, targets):
@@ -331,7 +432,8 @@ class Projects:
         targets = validate_targets(context.get("targets", []))
         if (context.get("project_id") != project["id"] or
                 context.get("skill_version") != skill["active"]["version"] or
-                context.get("selection") != project["selection"] or project["stale"]):
+                context.get("selection") != project["selection"] or
+                context.get("evidence_version", 0) != project.get("evidence_version", 0) or project["stale"]):
             raise Conflict("O contexto mudou. Copie um novo pacote para revisão.")
         versions = context.get("revision")
         if not isinstance(versions, dict) or any(
@@ -354,17 +456,13 @@ class Projects:
             category = proposal.get("category", "geral")
             self.rule(clean_proposal["text"], category)
             clean_proposal.update(id=str(uuid4()), category=category, status="pending", date=now())
-        params = prompts.parameters(project["analysis"]["meta"])
+        if "semantic" in review:
+            self.update_evidence(project, review["semantic"], "external")
         for role, body in replacements.items():
-            body = text(body, 80_000)
+            body = text(body, 240_000)
             if not body:
                 raise ValueError("Um prompt importado está vazio.")
-            if role == "video":
-                anchors = [project["references"][str(project["selection"][key])]["time"] for key in ROLES[:3]]
-                if params not in body or any(f"{time} s" not in body for time in anchors):
-                    raise ValueError("Inclua o bloco técnico exato e os três timestamps no prompt mestre.")
-                if prompts.has_prior_subject_reference(body):
-                    raise ValueError("O prompt mestre deve tratar o personagem aprovado como protagonista.")
+            prompts.validate_body(project, role, body)
             prompts.add_version(project, role, body, "Revisão externa importada",
                                 diagnostic=diagnostic, source="imported")
         if clean_proposal:

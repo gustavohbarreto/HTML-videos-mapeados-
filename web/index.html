@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
   <title>Video Reconstruction Studio</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
@@ -24,11 +24,12 @@
       </nav>
     </div>
   </header>
-  <section id="pairing" class="panel pairing" hidden aria-labelledby="pairing-title">
+  <section id="pairing" class="panel pairing" aria-labelledby="pairing-title">
     <div class="panel-header"><span class="brand-mark" aria-hidden="true"><span></span></span>
       <div><h1 id="pairing-title">Abrir o Studio</h1><p>Video Reconstruction Studio</p></div></div>
     <p>Use o código do seu espaço de trabalho. Na instalação pessoal, use o arquivo <code>access-code</code>
       ou inicie o Studio com <code>./start.sh --open</code>.</p>
+    <p id="boot-note" class="notice">Carregando o Studio. Se este aviso persistir, recarregue o endereço local indicado no Terminal e verifique se JavaScript está ativo.</p>
     <label for="access-code">Código da instalação</label>
     <input type="password" id="access-code" autocomplete="off" spellcheck="false">
     <div class="actions result-section"><button type="button" class="button primary" data-action="pair">Acessar instalação</button></div>

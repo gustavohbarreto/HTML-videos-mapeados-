@@ -12,6 +12,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from . import selection
+
 MAX_DURATION = 600
 MAX_FRAMES = 90_000
 SAMPLE_SIZE = 96, 54
@@ -253,7 +255,13 @@ def measure(path, frames, meta, stop, progress):
                 frequency = np.fft.rfft2((lum - lum.mean()) * window)
                 shift = (registered_shift(previous_fft, frequency)
                          if previous_fft is not None and not cut else None)
-                frame.update(luma=mean(lum), contrast=round(float(lum.std()), 3),
+                if shift is not None and i > 0:
+                    elapsed = float(Decimal(frame["time"]) - Decimal(frames[i-1]["time"]))
+                    if elapsed > 0:
+                        shift["speed"] = round(math.hypot(shift["x"], shift["y"]) / elapsed, 3)
+                regional_luma = [mean(chunk) for row in np.array_split(lum, 3, axis=0)
+                                 for chunk in np.array_split(row, 3, axis=1)]
+                frame.update(regional_luma=regional_luma, luma=mean(lum), contrast=round(float(lum.std()), 3),
                              edges=mean(np.abs(np.diff(lum, axis=1))), motion=motion,
                              departure=mean(np.abs(lum - first)), cut=cut,
                              zone=int(cell.argmax()) if motion > 0 else None, shift=shift)
@@ -268,35 +276,11 @@ def measure(path, frames, meta, stop, progress):
                 proc.wait()
 
 
-def select(frames):
-    last = len(frames) - 1
-    # Departure from the opening composition and adjacent-frame change are distinct signals.
-    peak = max(range(1, last), key=lambda i: (
-        frames[i]["departure"] + frames[i]["motion"] * 0.65 + 10 * frames[i]["cut"], -i
-    )) if last > 1 else last
-    chosen = {0, peak, last}
-    # Seed the ranking with cut neighborhoods and motion peaks, keeping chronological coverage.
-    activity = np.array([f["motion"] * 2 + f["departure"] * .2 + 30 * f["cut"]
-                         for f in frames])
-    distance = np.full(len(frames), len(frames))
-    indices = np.arange(len(frames))
-    for index in chosen:
-        distance = np.minimum(distance, np.abs(indices - index))
-    scores = activity / max(float(activity.max()), 1)
-    while len(chosen) < min(12, len(frames)):
-        rank = scores * .65 + np.sqrt(distance / max(1, last)) * 1.2
-        rank[list(chosen)] = -1
-        index = int(rank.argmax())
-        chosen.add(index)
-        distance = np.minimum(distance, np.abs(indices - index))
-    return {"initial": 0, "peak": peak, "final": last, "grid": sorted(chosen)}
-
-
 def frame_path(folder, index):
     return folder / "frames" / f"{index:06}.png"
 
 
-def extract(path, meta, folder, indices, stop=None):
+def extract(path, meta, folder, indices, stop=None, *, max_edge=None):
     missing = sorted({index for index in indices if not frame_path(folder, index).is_file()})
     if not missing:
         return
@@ -304,7 +288,11 @@ def extract(path, meta, folder, indices, stop=None):
     with tempfile.TemporaryDirectory(dir=folder) as name:
         scratch = Path(name)
         expression = "+".join(f"eq(n\\,{index})" for index in missing)
-        run(base(path, meta["stream"]) + ["-vf", f"select={expression}", "-fps_mode", "passthrough",
+        filters = f"select={expression}"
+        if max_edge is not None:
+            filters += (f",scale=w='min(iw,{max_edge})':h='min(ih,{max_edge})':"
+                        "force_original_aspect_ratio=decrease")
+        run(base(path, meta["stream"]) + ["-vf", filters, "-fps_mode", "passthrough",
              "-frames:v", str(len(missing)), "-threads", "2", str(scratch / "%06d.png")], stop)
         emitted = sorted(scratch.glob("*.png"))
         if len(emitted) != len(missing):
@@ -369,6 +357,9 @@ def analyze(path, stop, progress):
     measure(path, frames, meta, stop, progress)
     progress("audio")
     levels = audio_levels(path, meta["audio"], stop)
+    progress("consolidate")
+    principal, candidates = selection.plan(frames)
+    signals = selection.signals(frames)
     cuts = [f["index"] for f in frames if f["cut"]]
     luma_min = min(frames, key=lambda f: f["luma"])
     luma_max = max(frames, key=lambda f: f["luma"])
@@ -379,7 +370,8 @@ def analyze(path, stop, progress):
         "registration": {"registered": len(shifts), "displaced": sum(
             bool(shift["x"] or shift["y"]) for shift in shifts)},
         "luma": {"min": luma_min["index"], "max": luma_max["index"]},
-        "motion_max": motion_max["index"], "selection": select(frames),
+        "motion_max": motion_max["index"], "selection": principal,
+        "candidates": candidates, "signals": signals,
         "basis": "Sinais RGB de todos os quadros em 96 × 54. Luma aproximada e diferença "
                  "entre quadros em escala 0–255. Cortes são candidatos heurísticos. "
                  "O registro por correlação estima deslocamento bidimensional do conteúdo, "

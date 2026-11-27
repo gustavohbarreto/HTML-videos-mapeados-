@@ -6,6 +6,8 @@ import threading
 import unittest
 from pathlib import Path
 
+from PIL import Image
+
 from studio import media
 from studio.server import StudioServer
 
@@ -21,6 +23,8 @@ class BrowserWorkflow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             video = root / "browser.webm"
+            picture = root / "personagem.png"
+            Image.new("RGB", (32, 64), "purple").save(picture)
             media.run(["ffmpeg", "-v", "error", "-f", "lavfi",
                        "-i", "testsrc2=duration=2:size=320x180:rate=18", "-c:v", "libvpx-vp9", str(video)])
             with StudioServer(0, root / "data") as server:
@@ -56,10 +60,23 @@ class BrowserWorkflow(unittest.TestCase):
                         player.evaluate("(video) => video.play()")
                         page.wait_for_function("() => document.querySelector('video').currentTime > 0.05")
                         player.evaluate("(video) => video.pause()")
+                        page.locator("#character-input").set_input_files(picture)
+                        character = page.locator("#character-content img")
+                        expect(character).to_be_visible()
+                        expect(character).to_have_js_property("naturalHeight", 64)
+                        page.get_by_role("button", name="Ampliar referência").click()
+                        image_dialog = page.get_by_role("dialog")
+                        expect(image_dialog.get_by_role("img", name="personagem.png")).to_be_visible()
+                        image_dialog.get_by_role("button", name="Zoom").click()
+                        expect(image_dialog.locator(".zoomed")).to_be_visible()
+                        image_dialog.get_by_role("button", name="Fechar janela").click()
                         page.get_by_label("Alterações desejadas").fill("Substituir somente a mochila.")
                         page.get_by_role("button", name="Analisar vídeo").click()
                         expect(page.get_by_role("heading", name="Informações técnicas")).to_be_visible(timeout=25_000)
                         expect(page.locator(".frame-card")).to_have_count(15)
+                        expect(page.get_by_text("Análise semântica pendente", exact=False)).to_be_visible()
+                        self.assertEqual(page.locator("body").evaluate(
+                            "(element) => getComputedStyle(element).backgroundColor"), "rgb(246, 245, 249)")
                         page.get_by_role("button", name="Ampliar quadro 0").first.click()
                         viewer = page.get_by_role("dialog")
                         expect(viewer.locator("img")).to_be_visible()
@@ -105,6 +122,22 @@ class BrowserWorkflow(unittest.TestCase):
                             page.set_viewport_size({"width": width, "height": 840})
                             self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
                         self.assertEqual(errors, [])
+                        fallback = browser.new_page(java_script_enabled=False)
+                        fallback.goto(address)
+                        expect(fallback.get_by_role("heading", name="Abrir o Studio")).to_be_visible()
+                        expect(fallback.locator("#boot-note")).to_be_visible()
+                        private_context = browser.new_context()
+                        private_context.add_init_script("""
+                            Object.defineProperty(window, 'localStorage', {get() {
+                                throw new DOMException('Storage denied', 'SecurityError');
+                            }});
+                        """)
+                        private_page = private_context.new_page()
+                        private_page.goto(address)
+                        private_page.get_by_label("Código da instalação").fill(
+                            (root / "data" / "access-code").read_text().strip())
+                        private_page.get_by_role("button", name="Acessar instalação").click()
+                        expect(private_page.get_by_role("heading", name="Reconstrução de vídeo")).to_be_visible()
                         browser.close()
                 finally:
                     server.shutdown()

@@ -43,6 +43,18 @@ A duração do contêiner e o timestamp do último quadro aparecem separadamente
 
 Informações do FFprobe são diferenciadas de medições e estimativas. O processamento analítico examina os quadros em escala reduzida para limitar memória. Os PNGs são extraídos sob demanda com a resolução original após orientação, e as miniaturas da interface são geradas separadamente. A grade redimensiona as imagens proporcionalmente e põe a identificação fora da fotografia. A interface mostra quadros extraídos pelo FFmpeg como imagens de análise. Referências enviadas e materiais de comparação ficam disponíveis como arquivos de entrada. A criação de imagens e vídeos acontece na ferramenta externa escolhida pelo usuário. Prévia em navegador usa a mídia original e tenta MP4 local quando o formato combina com o FFmpeg, mas o navegador não o reproduz diretamente.
 
+## Evidências e qualidade da análise
+
+A análise técnica decodifica a sequência em escala reduzida, mede luma em nove regiões do quadro, nitidez relativa por bordas, variação entre quadros e deslocamento aparente do conteúdo. O deslocamento só é registrado quando há correspondência suficiente. Esses sinais sustentam candidatos de exposição, atividade e corte. A descrição de ações, personagens, oclusões, objetos e causas físicas exige evidência visual revisada.
+
+O intermediário é uma sugestão até receber confirmação. A pontuação considera diferenças dos estados de abertura e fechamento, atividade acumulada em uma janela curta, nitidez relativa e posição temporal. A grade preserva as três referências e favorece lacunas temporais, diversidade e atividade. Use **Recalcular seleção** para reaproveitar medições existentes ou **Refazer medições** para obter também as novas medições regionais. As duas operações preservam o histórico. As referências previamente confirmadas pelo usuário são mantidas. Gere novamente os prompts que a interface marcar como desatualizados.
+
+Em **Linha do tempo e evidências**, baixe amostras de até 24 quadros de um intervalo, com manifesto de índices e timestamps medidos. A amostra reduz os quadros maiores para no máximo 960 pixels na maior dimensão e usa um diretório temporário apagado ao terminar. Os downloads das referências principais continuam na resolução original. A amostra é calculada sob demanda e o servidor limita a concorrência.
+
+Use **Registrar evento** para documentar observações, ou importe o objeto `semantic` da resposta em **Revisar externamente**. A revisão pode enviar `events`, `continuity`, `frame_observations`, `sample_requests` e uma `peak_recommendation`. Cada evento identifica um elemento, um intervalo de frames, evidências e confiança. A continuidade registra visibilidade e oclusão independentemente dos demais movimentos. Os timestamps são derivados dos frames, e sugestões de troca intermediária só são aplicadas por confirmação. Quando a revisão altera evidências, somente os prompts que dependem delas ficam desatualizados. Cada versão mantém o texto integral, referências de evidência, verificações técnicas e a associação com seções relevantes da skill.
+
+Em **Melhorias e Correções**, a comparação coloca o quadro de referência, a imagem do personagem e o material informado no mesmo cartão. Revisões pontuais mantêm o conteúdo já revisado quando suas referências continuam válidas. Aprovações de regras permanecem explícitas.
+
 ## ChatGPT e revisão visual
 
 O Studio funciona localmente com análise computacional e prompts em inglês montados com os dados verificados. Para o site público, a documentação oficial do **Sign in with ChatGPT** descreve dois acessos:
@@ -73,6 +85,19 @@ O aplicativo não faz requisições externas, mantém credenciais de IA fora do 
 Use Terminal, Homebrew, Python e FFmpeg nativos ARM64. Confirme a arquitetura com `uname -m` e `python3 -c 'import platform; print(platform.machine())'`. As duas saídas devem indicar `arm64`. Para importar gravações grandes, comece com 1080p e mantenha espaço em disco para o original, os PNGs, a grade e a prévia do navegador.
 
 O Studio processa uma análise por vez. O cálculo usa quadros de 96 × 54 em sequência e o FFmpeg é configurado com dois threads nos caminhos de extração. Os lotes reaproveitam as miniaturas com dimensões máximas de 640 × 480, sem ampliar quadros menores, e são gravados em um ZIP temporário no diretório privado de dados. O consumo de memória em um M1 de 8 GB ainda precisa ser medido. Os testes de regressão foram executados em Linux.
+
+## Atualizar uma instalação existente
+
+Encerre o Studio com **Ctrl+C** e execute no checkout que já usa:
+
+```bash
+git switch main
+git pull --ff-only origin main
+.venv/bin/python -m pip install -r requirements.txt
+./start.sh --open
+```
+
+Os dados existentes permanecem no diretório configurado. Abra o projeto anterior e escolha **Refazer medições** para preservar seu histórico e obter a análise nova. Se o Safari mostrar a tela inicial sem abrir a interface, confirme o endereço local indicado no Terminal, recarregue a página e verifique se JavaScript está ativo. O cartão de acesso permanece visível se o script falhar. Há uma validação automatizada para armazenamento local negado no Chromium. A reprodução e a primeira abertura no Safari do macOS requerem validação no aparelho.
 
 ## Projetos, skill e controle administrativo
 
@@ -114,7 +139,9 @@ O servidor atual escuta em loopback. Os convites permitem validar o isolamento n
 | `studio/media.py` | FFmpeg, FFprobe, sinais audiovisuais, quadros e grade |
 | `studio/projects.py` | Processamento cancelável, revisão, comparação e projetos |
 | `studio/prompts.py` | Prompts, versões, revisões e pacote externo |
-| `studio/visual.py` | Manifesto e exportação de lotes de imagens para revisão |
+| `studio/visual.py` | Manifestos, lotes de revisão e amostras densas por intervalo |
+| `studio/selection.py` | Candidatos intermediários e grade com cobertura temporal |
+| `studio/evidence.py` | Validação de eventos, continuidade, evidências e intervalos |
 | `studio/storage.py` | Persistência e histórico versionado da skill |
 | `tests/` | Testes locais de API, mídia e navegador |
 
