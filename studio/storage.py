@@ -10,6 +10,8 @@ from pathlib import Path
 from threading import RLock
 from uuid import UUID, uuid4
 
+from . import photometry
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/video-reconstruction-master/SKILL.md"
 ROLES = ("initial", "peak", "final", "video")
@@ -65,7 +67,14 @@ class Store:
 
     def load(self, project_id):
         with self.lock:
-            return read(self.folder(project_id) / "project.json")
+            project = read(self.folder(project_id) / "project.json")
+            legacy = [role for role, entry in project["prompts"].items() if any(
+                version["number"] == entry["active"] and version.get("photometry_protocol") != photometry.REVISION
+                for version in entry["versions"]
+            )]
+            if legacy:
+                project["stale"] = list(dict.fromkeys(project["stale"] + legacy))
+            return project
 
     def save(self, project):
         with self.lock:
@@ -116,12 +125,22 @@ class Store:
             versions = read(path) if path.exists() else [
                 {"version": 1, "date": None, "reason": "Skill original", "rules": []}
             ]
+            latest = versions[-1]["rules"]
+            if {r["id"] for r in latest if r.get("mandatory") and r["enabled"]} != photometry.RULE_IDS:
+                date = now()
+                versions.append({"version": len(versions) + 1, "date": date,
+                                 "reason": "Protocolo fotométrico aprovado pelo proprietário",
+                                 "rules": [rule for rule in latest if rule["id"] not in photometry.RULE_IDS]
+                                 + photometry.permanent_rules(date)})
+                write(path, versions)
             return {"original": self.original, "hash": self.protocol_hash, "versions": versions,
                     "active": versions[-1]}
 
     def save_rules(self, rules, reason):
         with self.lock:
             versions = self.skill()["versions"]
+            permanent = [rule for rule in versions[-1]["rules"] if rule["id"] in photometry.RULE_IDS]
+            rules = [rule for rule in rules if rule["id"] not in photometry.RULE_IDS] + permanent
             versions.append({"version": len(versions) + 1, "date": now(), "reason": reason,
                              "rules": copy.deepcopy(rules)})
             write(self.root / "skill.json", versions)

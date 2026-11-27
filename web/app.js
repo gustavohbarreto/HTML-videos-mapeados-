@@ -55,8 +55,11 @@ function notify(message) {
   toastTimer = setTimeout(() => { element.hidden = true; }, 5000);
 }
 
+const primaryActions = new Set(["remeasure", "confirm-frame", "copy-prompt", "correct", "external", "save-intent"]);
+
 function button(label, action, data = "", kind = "ghost") {
-  return `<button class="button ${kind}" type="button" data-action="${action}" ${data}>${label}</button>`;
+  const tone = primaryActions.has(action) && ["ghost", "secondary"].includes(kind) ? "primary" : kind;
+  return `<button class="button ${tone}" type="button" data-action="${action}" ${data}>${label}</button>`;
 }
 
 function download(label, path, separator = "?") {
@@ -163,7 +166,27 @@ function renderExtraReferences() {
       <div><h3>${escape(item.name)}</h3><p class="muted">${item.width} × ${item.height}${item.size ? " · " + size(item.size) : ""}</p>
       <div class="actions">${button("Ampliar", "attachment", `data-path="reference/${item.id}"`)}
       ${download("Baixar referência", "reference/" + item.id)}
-      ${button("Remover", "remove-reference", `data-id="${item.id}"`)}</div></div></div>`).join("")}`;
+      ${button("Remover", "remove-reference", `data-id="${item.id}"`)}
+      ${continuityButton(item)}</div></div></div>`).join("")}`;
+}
+
+function continuityButton(item) {
+  if (item.kind !== "image") return "";
+  const assigned = (project.continuity_refs || []).includes(item.id);
+  const selected = assigned && (project.continuity_identities?.[item.id] ?? null) === (project.character?.id ?? null);
+  return `${selected ? '<span class="continuity-mark">Continuidade aprovada</span>' : ""}
+    ${button(selected ? "Retirar da continuidade" : assigned ? "Revalidar para a identidade atual" : "Aprovar para continuidade", "continuity-reference",
+      `data-id="${item.id}" data-approve="${!selected}"`, selected ? "ghost" : "secondary")}`;
+}
+
+function continuityImages() {
+  const byId = new Map([
+    ...(project.extra_references || []).map((item) => [item.id, {...item, path: "reference/" + item.id}]),
+    ...(project.comparisons || []).map((item) => [item.id, {...item, path: "comparison/" + item.id}]),
+  ]);
+  return (project.continuity_refs || [])
+    .filter((id) => (project.continuity_identities?.[id] ?? null) === (project.character?.id ?? null))
+    .map((id) => byId.get(id)).filter(Boolean);
 }
 
 function renderProgress() {
@@ -222,6 +245,70 @@ function frameCard(index, role = "", sequence = 0) {
     </div></article>`;
 }
 
+const sharedFields = {
+  identity: "Identidade e características permanentes", pigmentation: "Pigmentação e subtom intrínsecos",
+  materials: "Cores intrínsecas dos materiais", lighting: "Luz ambiente e direção aparente",
+  camera: "Condições fotográficas", exposure: "Variações reais de exposição",
+  orientation: "Mudanças de orientação", shadows: "Distribuição das sombras",
+};
+const regions = {
+  head: "Cabeça", face: "Rosto", visible_left: "Lado esquerdo visível", visible_right: "Lado direito visível",
+  lit: "Região iluminada", shadow: "Região sombreada", forehead: "Testa", cheek: "Bochecha", nose: "Nariz",
+  eyes: "Olhos e órbitas", chin: "Sob o queixo", hair: "Cabelo", neck: "Pescoço", shoulder: "Ombros",
+  clothing: "Vestimenta", background: "Fundo adjacente", reflection: "Superfície refletora",
+};
+const photoStates = {pending: "Pendente", estimated: "Estimativa", observed: "Observação verificada"};
+const photoOptions = (labels, selected) => Object.entries(labels).map(([value, label]) =>
+  `<option value="${value}" ${selected === value ? "selected" : ""}>${escape(label)}</option>`).join("");
+
+function photometryPanel() {
+  const photo = project.photometry || {};
+  const approvals = continuityImages();
+  return `<section class="panel result-section" id="photometry">
+    <div class="section-heading"><div><h2>Consistência fotográfica</h2>
+    <p>Contexto compartilhado por todas as versões novas deste projeto.</p></div>
+    <div class="actions">${button("Editar contexto", "edit-photo-shared", "", "secondary")}
+    ${button("Registrar região", "edit-photo-region")}</div></div>
+    <ul class="photo-authority"><li>Frame original · cenário, pose, perspectiva e luz do instante.</li>
+    <li>Referência oficial · identidade, anatomia, pigmentação e cores intrínsecas.</li>
+    <li>Reconstrução aprovada · apoio à continuidade de identidade e materiais.</li></ul>
+    <p class="photometry-status">Estado do contexto · ${escape(photoStates[photo.shared?.status || "pending"])}</p>
+    ${photo.shared?.status === "observed" && photo.character_id && photo.character_id !== project.character?.id
+      ? '<p class="muted">As notas de identidade serão reavaliadas para a referência oficial atual.</p>' : ""}
+    ${approvals.length ? `<div class="compare-assets photometry-assets">${approvals.map((item) =>
+      `<figure>${attachmentImage(item, item.path)}<figcaption>${escape(item.name)} · continuidade aprovada</figcaption></figure>`).join("")}</div>`
+      : '<p class="muted">Você pode aprovar uma comparação ou referência complementar como apoio à continuidade.</p>'}
+    <div id="photo-rows">${(photo.regions || []).map((item) => `<article class="rule-row">
+      <strong>#${item.frame} · ${escape(item.time)} s · ${regions[item.region]}</strong>
+      <p>${photoStates[item.status]} ${item.note ? "· " + escape(item.note) : ""}</p>
+      ${item.measurement ? `<p class="muted">Medição direta de luma codificada · ${item.measurement.encoded_luma_mean}/255
+        · dispersão ${item.measurement.encoded_luma_spread}/255 · ${item.measurement.pixel_count} pixels</p>` : ""}
+      ${button("Editar região", "edit-photo-region", `data-frame="${item.frame}" data-region="${item.region}"`)}</article>`).join("")}</div>
+  </section>`;
+}
+
+function photoRegionEditor(frame, region) {
+  const current = (project.photometry?.regions || []).find((item) => item.frame === frame && item.region === region);
+  const choices = [...new Set([...roles.slice(0, 3).map((role) => project.selection[role]), frame])];
+  modal("photo-region", "Região fotométrica", `<p class="muted">Escolha a região vista na fotografia. O retângulo opcional mede pixels do frame.
+    Luma da imagem não determina pigmentação nem direção física da luz.</p>
+    <label for="photo-frame">Quadro</label><select id="photo-frame">
+      ${choices.map((index) => `<option value="${index}" ${index === frame ? "selected" : ""}>#${index}</option>`).join("")}</select>
+    <img id="photo-frame-preview" class="photo-region-preview" src="${asset("thumb/" + frame)}" alt="Quadro selecionado">
+    <label for="photo-region">Região</label><select id="photo-region">${photoOptions(regions, region)}</select>
+    <label for="photo-status">Estado</label><select id="photo-status">${photoOptions(photoStates, current?.status || "pending")}</select>
+    <label for="photo-note">Descrição visual</label><textarea id="photo-note" rows="3" maxlength="2400">${escape(current?.note)}</textarea>
+    <p class="muted">Retângulo opcional, normalizado de 0 a 1 a partir do canto superior esquerdo.</p>
+    <div class="photo-coordinate">${["X", "Y", "Largura", "Altura"].map((label, i) =>
+      `<div><label for="photo-c${i}">${label}</label><input type="number" min="0" max="1" step="any" id="photo-c${i}" value="${current?.bounds?.[i] ?? ""}"></div>`).join("")}</div>
+    <div class="actions">${button("Salvar região", "save-photo-region",
+      current ? `data-frame="${frame}" data-region="${region}"` : "", "primary")}
+    ${current ? button("Remover região", "remove-photo-region", `data-frame="${frame}" data-region="${region}"`, "ghost danger") : ""}</div>`);
+  $("#photo-frame").addEventListener("change", (event) => {
+    $("#photo-frame-preview").src = asset("thumb/" + event.target.value);
+  });
+}
+
 function renderResults() {
   const root = $("#results");
   if (!project?.analysis) {
@@ -270,6 +357,7 @@ function renderResults() {
       <div class="contact-grid">${selection.grid.map((index, i) => frameCard(index, "", i + 1)).join("")}</div>
     </section>
     ${evidencePanel()}
+    ${photometryPanel()}
     <section id="prompts" class="panel result-section">
       <div class="section-heading"><div><h2>Prompts</h2><p>Texto integral em inglês, com histórico individual.</p></div>
       ${stale ? button("Regenerar afetados", "regenerate", "", "primary") : button("Revisar externamente", "external", "", "secondary")}</div>
@@ -388,9 +476,16 @@ function promptCard(role) {
   return `<details id="prompt-${role}"><summary>${title[role]} · v${version.number} · ${state}</summary>
     ${context}
     <p class="muted">${escape(localDate(version.date))} · ${escape(version.reason)} · ${version.body.trim().split(/\s+/).length} palavras</p>
+    ${version.photometry_protocol ? '<p class="muted">Estrutura do prompt verificada. A aprovação fotográfica requer comparar as imagens geradas externamente.</p>' : ""}
     ${version.audit ? `<p class="muted">Skill · seções ${version.audit.skill_sections.join(", ")} · ${version.audit.evidence_ids.length} evidências revisadas.</p>` : ""}
     <p>${role === "video" ? "Anexe as três imagens aprovadas e a grade na ordem indicada abaixo." :
       "Imagem 01 · quadro extraído. Imagem 02 · referência oficial do personagem."}</p>
+    ${role === "video" && project.character ? `<p>Imagem 05 · ${escape(project.character.name)} · identidade oficial.</p>` : ""}
+    ${continuityImages().map((item, i) => {
+      const start = role === "video" ? (project.character ? 6 : 5) : 3;
+      return `<p>Imagem ${String(i + start).padStart(2, "0")} · ${escape(item.name)}
+        · continuidade complementar. ${download("Baixar imagem", item.path)}</p>`;
+    }).join("")}
     <div class="actions">${button("Copiar prompt", "copy-prompt", `data-role="${role}"${stale ? " disabled" : ""}`)}
       ${button("Histórico e versões", "versions", `data-role="${role}"`)}
       ${button("Editar prompt", "edit-prompt", `data-role="${role}"`)}
@@ -407,7 +502,7 @@ function historyItem(entry) {
     const media = item.kind === "video" ?
       `<video controls preload="metadata" src="${asset(path)}" aria-label="${escape(item.name)}"></video>` :
       attachmentImage(item, path);
-    return `<figure>${media}<figcaption>${escape(item.name)}</figcaption></figure>`;
+    return `<figure>${media}<figcaption>${escape(item.name)} ${continuityButton(item)}</figcaption></figure>`;
   }).join("");
   return `<article class="message"><small class="muted">${escape(localDate(entry.date))}</small>
     <h3>Solicitação</h3><p>${escape(entry.message)}</p><h3>Diagnóstico</h3><p>${escape(entry.diagnostic)}</p>
@@ -523,7 +618,8 @@ async function skillEditor() {
       ${button("Copiar skill original", "copy-dom", 'data-element="original-body"')}
       <pre id="original-body">${escape(skill.original)}</pre></details>
     <details id="skill-rules" open><summary>Regras permanentes</summary>
-      ${skill.active.rules.map((rule) => `<div class="rule-row"><p>${escape(rule.category)} · ${rule.enabled ? "Ativa" : "Desativada"}</p>
+      ${skill.active.rules.map((rule) => rule.mandatory ?
+        `<article class="rule-row"><strong>Protocolo permanente</strong><pre>${escape(rule.text)}</pre></article>` : `<div class="rule-row"><p>${escape(rule.category)} · ${rule.enabled ? "Ativa" : "Desativada"}</p>
       <label for="rule-${rule.id}">Texto da regra</label>
       <textarea id="rule-${rule.id}" maxlength="4000">${escape(rule.text)}</textarea>
       <div class="actions">${button("Salvar edição", "edit-rule", `data-id="${rule.id}"`)}
@@ -575,7 +671,8 @@ function external() {
     ${download("Baixar grade", "grid")}
     ${roles.slice(0, 3).map((role) => download(labels[role], "frame/" + project.selection[role])).join("")}
     ${project.character ? download("Referência do personagem", "character") : ""}
-    ${(project.extra_references || []).map((item, index) => download("Referência " + (index + 1), "reference/" + item.id)).join("")}</div>
+    ${(project.extra_references || []).map((item, index) => download("Referência " + (index + 1), "reference/" + item.id)).join("")}
+    ${continuityImages().map((item, i) => download("Continuidade aprovada " + (i + 1), item.path)).join("")}</div>
     <label for="external-target">Prompts autorizados</label>
     <select id="external-target" multiple>${roleButtons(currentRoles())}</select>
     <p class="muted">Seleção vazia inclui os quatro prompts. Verifique o texto e os arquivos antes de compartilhar.</p>
@@ -727,6 +824,47 @@ const actionHandlers = {
   async "confirm-frame"({role, index}) {
     await mutate("/selection", {role, index: Number(index)});
     notify("Referência confirmada.");
+  },
+  async "continuity-reference"({id, approve}) {
+    await mutate("/continuity-reference", {id, approved: approve === "true"});
+    notify(approve === "true" ? "Referência aprovada para continuidade." : "Referência retirada da continuidade.");
+  },
+  "edit-photo-shared"() {
+    const current = {...project.photometry?.shared};
+    if ((project.photometry?.character_id ?? null) !== (project.character?.id ?? null)) {
+      for (const field of ["identity", "pigmentation", "materials"]) delete current[field];
+    }
+    modal("photo", "Contexto fotográfico compartilhado", `<p class="muted">Registre somente o que verificou nas referências. Use inglês para levar as observações diretamente aos prompts.</p>
+      <label for="photo-shared-status">Estado das observações</label>
+      <select id="photo-shared-status">${photoOptions(photoStates, current.status || "pending")}</select>
+      ${Object.entries(sharedFields).map(([key, label]) => `<label for="photo-s-${key}">${label}</label>
+        <textarea id="photo-s-${key}" data-shared-photo="${key}" rows="2" maxlength="2400">${escape(current[key])}</textarea>`).join("")}
+      <div class="actions">${button("Salvar contexto", "save-photo-shared", "", "primary")}</div>`);
+  },
+  async "save-photo-shared"() {
+    const shared = {status: $("#photo-shared-status").value};
+    for (const field of $$("[data-shared-photo]", $("#modal-body"))) shared[field.dataset.sharedPhoto] = field.value;
+    await mutate("/photometry", {shared});
+    closeDialog();
+  },
+  "edit-photo-region": ({frame, region}) => photoRegionEditor(frame === undefined ? project.selection.peak : Number(frame), region || "face"),
+  async "save-photo-region"({frame, region}) {
+    const row = {frame: Number($("#photo-frame").value), region: $("#photo-region").value,
+      status: $("#photo-status").value, note: $("#photo-note").value};
+    const bounds = [0, 1, 2, 3].map((i) => $("#photo-c" + i).value);
+    if (bounds.some(Boolean)) {
+      if (!bounds.every(Boolean)) throw new Error("Preencha as quatro coordenadas ou deixe todas em branco.");
+      row.bounds = bounds.map(Number);
+    }
+    const existing = (project.photometry?.regions || []).filter((item) =>
+      !(item.frame === Number(frame) && item.region === region) && !(item.frame === row.frame && item.region === row.region));
+    await mutate("/photometry", {regions: [...existing, row]});
+    closeDialog();
+  },
+  async "remove-photo-region"({frame, region}) {
+    await mutate("/photometry", {regions: project.photometry.regions.filter((item) =>
+      item.frame !== Number(frame) || item.region !== region)});
+    closeDialog();
   },
   remeasure: () => mutate("/remeasure"),
   async reselect() {

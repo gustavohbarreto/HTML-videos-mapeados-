@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-from . import evidence, media, prompts, selection
+from . import evidence, media, photometry, prompts, selection
 from .storage import ROLES, now, read, write
 
 BUSY = {"queued", "running"}
@@ -129,6 +129,8 @@ class Projects:
         item = next((item for item in references if item["id"] == media_id), None)
         if item is None:
             raise FileNotFoundError("Referência não encontrada.")
+        if media_id in project.get("continuity_refs", []):
+            self.continuity_reference(project, media_id, False)
         references.remove(item)
         project["stale"] = list(project["prompts"])
         self.store.save(project)
@@ -425,6 +427,44 @@ class Projects:
         return {"id": str(uuid4()), "text": value, "category": category,
                 "enabled": True, "date": now()}
 
+    def continuity_reference(self, project, media_id, approved):
+        if type(approved) is not bool:
+            raise ValueError("Confirme o uso da imagem para continuidade.")
+        items = project.get("extra_references", []) + project.get("comparisons", [])
+        if not any(item["id"] == media_id and item["kind"] == "image" for item in items):
+            raise FileNotFoundError("Imagem do projeto não encontrada.")
+        selected = project.get("continuity_refs", [])
+        revised = list(dict.fromkeys([*selected, media_id])) if approved else [key for key in selected if key != media_id]
+        original_identity = project.get("continuity_identities", {})
+        bindings = dict(original_identity)
+        if approved:
+            bindings[media_id] = (project.get("character") or {}).get("id")
+        else:
+            bindings.pop(media_id, None)
+        if revised != selected or bindings != original_identity:
+            project["continuity_refs"] = revised
+            project["continuity_identities"] = bindings
+            project["photometry_version"] = project.get("photometry_version", 0) + 1
+            self.mark_stale(project, ROLES)
+
+    def update_photometry(self, project, payload, source):
+        prior = {role: photometry.fingerprint(project, role) for role in ROLES}
+        folder = self.store.folder(project["id"])
+        measured = self.full(project)
+        def get_image(index):
+            path = media.frame_path(folder, index)
+            if not path.exists():
+                media.extract(folder / project["source"]["file"], measured["meta"], folder, [index])
+            return path
+        normalized = photometry.parse(project, payload, measured["frames"], get_image, source)
+        original = project.get("photometry")
+        if normalized != original:
+            if original:
+                project.setdefault("photometry_history", []).append(original)
+            project["photometry"] = normalized
+            project["photometry_version"] = project.get("photometry_version", 0) + 1
+            self.mark_stale(project, [role for role in ROLES if prior[role] != photometry.fingerprint(project, role)])
+
     def import_review(self, project, review, context):
         if not isinstance(review, dict) or not isinstance(context, dict):
             raise ValueError("Respostas e contexto precisam estar em JSON.")
@@ -433,7 +473,8 @@ class Projects:
         if (context.get("project_id") != project["id"] or
                 context.get("skill_version") != skill["active"]["version"] or
                 context.get("selection") != project["selection"] or
-                context.get("evidence_version", 0) != project.get("evidence_version", 0) or project["stale"]):
+                context.get("evidence_version", 0) != project.get("evidence_version", 0) or
+                context.get("photometry_version", 0) != project.get("photometry_version", 0) or project["stale"]):
             raise Conflict("O contexto mudou. Copie um novo pacote para revisão.")
         versions = context.get("revision")
         if not isinstance(versions, dict) or any(
@@ -458,6 +499,8 @@ class Projects:
             clean_proposal.update(id=str(uuid4()), category=category, status="pending", date=now())
         if "semantic" in review:
             self.update_evidence(project, review["semantic"], "external")
+        if "photometry" in review:
+            self.update_photometry(project, review["photometry"], "external")
         for role, body in replacements.items():
             body = text(body, 240_000)
             if not body:

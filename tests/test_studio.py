@@ -16,9 +16,9 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from studio import media, prompts
+from studio import media, photometry, prompts
 from studio.server import StudioServer
-from studio.storage import ROLES, SKILL
+from studio.storage import ROLES, SKILL, read, write
 
 
 @unittest.skipUnless(media.tools_available(), "FFmpeg and FFprobe are required")
@@ -193,8 +193,8 @@ class Integration(unittest.TestCase):
         next_project = self.analyze(second)
         self.assertIn(rule["text"], prompts.current(next_project, "initial")["body"])
         skill_restored = self.call("/api/skill/restore", "POST", {"version": 1})
-        self.assertEqual(skill_restored["active"]["rules"], [])
-        self.assertEqual(skill_restored["active"]["version"], 3)
+        self.assertEqual({rule["id"] for rule in skill_restored["active"]["rules"]}, photometry.RULE_IDS)
+        self.assertEqual(skill_restored["active"]["version"], 4)
         self.stop()
         self.boot()
         persisted = self.call(route)
@@ -312,6 +312,109 @@ class Integration(unittest.TestCase):
         self.assertEqual(changed["evidence_history"][0]["events"][0]["id"], "hold")
         self.assertEqual(changed["stale"], ["peak", "video"])
 
+    def test_photometry_shared_context_regions_and_continuity(self):
+        route = self.create()
+        png = io.BytesIO()
+        Image.new("RGB", (32, 24), "purple").save(png, format="PNG")
+        self.attach(route, "video", self.video.name, self.video.read_bytes())
+        self.attach(route, "character", "identity.png", png.getvalue())
+        attached = self.attach(route, "reference", "approved.png", png.getvalue())
+        approval_id = attached["extra_references"][-1]["id"]
+        self.call(route + "/continuity-reference", "POST", {"id": approval_id, "approved": True})
+        state = self.analyze(route)
+        self.assertEqual(state["continuity_refs"], [approval_id])
+        self.assertTrue(self.call(route + "/asset/reference/" + approval_id).startswith(b"\x89PNG"))
+        self.call(route + "/asset/reference/" + approval_id, status=401, authorized=False)
+        peak = state["selection"]["peak"]
+        original_grid = self.call(route + "/asset/grid")
+        packet = self.call(route + "/review-packet", "POST", {"roles": ["peak"]})
+        for _, title, _ in photometry.RULES:
+            self.assertIn(title, packet["packet"])
+        self.assertIn("approved.png", packet["packet"])
+        self.assertIn('normalized bounds', packet["packet"])
+        response = {
+            "diagnostic": "Regions were inspected in this synthetic fixture.",
+            "photometry": {"shared": {"status": "observed", "pigmentation": "Keep the approved violet undertone.",
+                                      "lighting": "Maintain local asymmetry."},
+                           "regions": [{
+                               "frame": peak, "region": "visible_left", "status": "observed",
+                               "note": "Image-left is less illuminated at this anchor.",
+                               "bounds": [0, 0, .5, .5], "measurement": {"encoded_luma_mean": -1},
+                           }, {
+                               "frame": peak, "region": "eyes", "status": "estimated",
+                               "note": "The socket edge may be in shadow.",
+                           }]},
+            "prompts": {"peak": prompts.current(state, "peak")["body"] + "\nAn individually reviewed instruction."},
+        }
+        revised = self.call(route + "/import-review", "POST", {"context": packet["context"], "review": response})
+        self.assertEqual(revised["photometry"]["source"], "external")
+        direct = revised["photometry"]["regions"][0]["measurement"]
+        self.assertEqual(direct["pixel_count"], 160 * 90)
+        self.assertGreaterEqual(direct["encoded_luma_mean"], 0)
+        self.assertEqual(revised["stale"], ["initial", "final", "video"])
+        updated = self.call(route + "/generate", "POST", {"roles": revised["stale"]})
+        self.assertEqual(updated["selection"], state["selection"])
+        self.assertEqual(self.call(route + "/asset/grid"), original_grid)
+        contexts = []
+        for role in ROLES:
+            body = prompts.current(updated, role)["body"]
+            for _, heading, _ in photometry.RULES:
+                self.assertEqual(body.count(heading), 1)
+            self.assertIn("PHOTOGRAPHIC FINAL CHECK", body)
+            self.assertIn("approved.png", body)
+            contexts.append(body.split("SHARED PROJECT CONTEXT\n", 1)[1].split("\n\n", 1)[0])
+            if role in {"peak", "video"}:
+                self.assertIn("Image-left is less illuminated", body)
+                self.assertIn("estimate, verify against the plate", body)
+                self.assertIn("direct decoded-pixel measurement", body)
+            else:
+                self.assertNotIn("Image-left is less illuminated", body)
+        self.assertEqual(len(set(contexts)), 1)
+        self.assertIn("An individually reviewed instruction.", prompts.current(updated, "peak")["body"])
+        self.attach(route, "character", "identity-new.png", png.getvalue())
+        replaced = self.call(route + "/generate", "POST", {"roles": list(ROLES)})
+        self.assertNotIn("Keep the approved violet undertone.", prompts.current(replaced, "video")["body"])
+        self.assertEqual(photometry.shared_context(replaced)["continuity"], [])
+        self.assertEqual(replaced["continuity_refs"], [approval_id])
+        self.assertEqual(replaced["photometry"]["shared"]["pigmentation"], "Keep the approved violet undertone.")
+        confirmed = self.call(route + "/continuity-reference", "POST", {"id": approval_id, "approved": True})
+        self.assertEqual(photometry.shared_context(confirmed)["continuity"][0]["id"], approval_id)
+        removed = self.call(route + "/upload/reference/" + approval_id, "DELETE")
+        self.assertEqual(removed["continuity_refs"], [])
+
+    def test_skill_migration_keeps_versions_and_marks_legacy_prompts(self):
+        skill_path = self.directory / "skill.json"
+        saved = [{"version": 1, "date": None, "reason": "Skill original", "rules": []},
+                 {"version": 2, "date": "2026-01-01", "reason": "Historical approval",
+                  "rules": [{"id": "older-rule", "text": "Keep prior guidance.", "category": "geral", "enabled": True}]}]
+        write(skill_path, saved)
+        first = self.call("/api/skill")
+        self.assertEqual(first["versions"][:2], saved)
+        self.assertEqual(first, self.call("/api/skill"))
+        self.assertEqual(first["active"]["version"], 3)
+        self.assertIn("older-rule", {item["id"] for item in first["active"]["rules"]})
+        self.call("/api/skill/rule", "POST", {"id": "intrinsic-pigmentation", "enabled": False}, status=409)
+        restored = self.call("/api/skill/restore", "POST", {"version": 1})
+        self.assertEqual(restored["versions"][:2], saved)
+        self.assertEqual({row["id"] for row in restored["active"]["rules"]}, photometry.RULE_IDS)
+        route = self.create()
+        self.attach(route, "video", self.video.name, self.video.read_bytes())
+        before = self.analyze(route)
+        path = self.directory / "projects" / before["id"] / "project.json"
+        old = read(path)
+        version = old["prompts"]["peak"]["versions"][0]
+        version.pop("photometry_protocol")
+        version["reference"].pop("photometry")
+        version["body"] = photometry.without_protocol(version["body"])
+        write(path, old)
+        loaded = self.call(route)
+        self.assertEqual(loaded["stale"], ["peak"])
+        self.assertEqual(read(path), old)
+        regenerated = self.call(route + "/generate", "POST", {"roles": ["peak"]})
+        self.assertEqual(regenerated["selection"], before["selection"])
+        self.assertEqual(regenerated["prompts"]["peak"]["versions"][0], version)
+        self.assertEqual(prompts.current(regenerated, "peak")["photometry_protocol"], photometry.REVISION)
+
     def test_remeasurement_preserves_confirmed_references_and_history(self):
         route = self.create()
         self.attach(route, "video", self.video.name, self.video.read_bytes())
@@ -420,7 +523,7 @@ class Integration(unittest.TestCase):
         second_client = login(second_path)
         self.assertEqual(self.call("/api/status")["workspace"], second)
         self.assertEqual(self.call("/api/projects"), [])
-        self.assertEqual(self.call("/api/skill")["active"]["rules"], [])
+        self.assertEqual({rule["id"] for rule in self.call("/api/skill")["active"]["rules"]}, photometry.RULE_IDS)
         self.call(first_route, status=404)
         self.call(first_route + "/asset/source", status=404)
         self.call(first_route + "/asset/visual-batches", status=404)
@@ -432,7 +535,7 @@ class Integration(unittest.TestCase):
         self.call("/api/projects", status=401)
         self.client = first_client
         self.assertEqual(self.call(first_route)["id"], first_route.rsplit("/", 1)[-1])
-        self.assertEqual(len(self.call("/api/skill")["active"]["rules"]), 1)
+        self.assertEqual(len(self.call("/api/skill")["active"]["rules"]), 1 + len(photometry.RULE_IDS))
         rotated = self.root / "rotated.studio-invite"
         self.server.accounts.issue(rotated, first)
         self.call(first_route, status=401)
@@ -444,7 +547,7 @@ class Integration(unittest.TestCase):
         self.client = local_client
         self.call(local_route)
         self.call(first_route, status=404)
-        self.assertEqual(self.call("/api/skill")["active"]["rules"], [])
+        self.assertEqual({rule["id"] for rule in self.call("/api/skill")["active"]["rules"]}, photometry.RULE_IDS)
         self.client = second_client
         self.call("/api/projects", status=401)
 

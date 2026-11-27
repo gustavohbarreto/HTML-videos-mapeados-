@@ -18,7 +18,7 @@ from pathlib import Path
 from threading import BoundedSemaphore, RLock, Thread
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import evidence, media, prompts, visual
+from . import evidence, media, photometry, prompts, visual
 from .accounts import Accounts, SESSION_SECONDS
 from .projects import Conflict, Projects, text, validate_targets
 from .storage import MEDIA, ROLES, ROOT, Store, identifier
@@ -307,6 +307,10 @@ class Handler(BaseHTTPRequestHandler):
         store, projects = self.store, self.projects
         if action == ["duplicate"]:
             return self.deliver(store.duplicate(project), 201)
+        if action == ["continuity-reference"]:
+            projects.continuity_reference(project, identifier(body.get("id")), body.get("approved"))
+            store.save(project)
+            return self.deliver(project)
         if not project["analysis"]:
             raise Conflict("Analise um vídeo para continuar.")
         if action in (["frame"], ["selection"]):
@@ -320,6 +324,8 @@ class Handler(BaseHTTPRequestHandler):
             projects.refresh_selection(project)
         elif action == ["evidence"]:
             projects.update_evidence(project, body, "user")
+        elif action == ["photometry"]:
+            projects.update_photometry(project, body, "user")
         elif action == ["edit-prompt"]:
             role = body.get("role")
             if role not in ROLES:
@@ -357,6 +363,7 @@ class Handler(BaseHTTPRequestHandler):
             context = {"project_id": project["id"], "selection": project["selection"],
                        "skill_version": skill["active"]["version"],
                        "evidence_version": project.get("evidence_version", 0),
+                       "photometry_version": project.get("photometry_version", 0),
                        "targets": roles, "revision": {role: prompts.current(project, role)["number"]
                                                      for role in roles}}
             return self.deliver({"packet": packet, "context": context})
@@ -392,6 +399,8 @@ class Handler(BaseHTTPRequestHandler):
                 rule = next((rule for rule in rules if rule["id"] == body["id"]), None)
                 if rule is None:
                     raise ValueError("Regra inexistente.")
+                if rule.get("mandatory"):
+                    raise Conflict("Este protocolo permanente foi aprovado para todos os prompts.")
                 if "text" in body:
                     edit = projects.rule(body["text"], body.get("category", rule["category"]))
                     rule.update(text=edit["text"], category=edit["category"])
@@ -412,6 +421,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Configuração de regras inválida.")
             rules = []
             for item in incoming:
+                if item.get("id") in photometry.RULE_IDS:
+                    continue
                 rule = projects.rule(item.get("text"), item.get("category", "preferência"))
                 rule["enabled"] = item.get("enabled", True) is not False
                 rules.append(rule)

@@ -4,7 +4,7 @@ import json
 import re
 from uuid import uuid4
 
-from . import evidence
+from . import evidence, photometry
 from .storage import ROLES, now
 from .visual import visual_batches
 
@@ -104,6 +104,7 @@ def visual_instructions(project, role):
 
 
 def validate_body(project, role, body):
+    body = photometry.without_protocol(body)
     frames = project["analysis"].get("frames")
     roles = ROLES[:3] if role == "video" else (role,)
     anchors = [project["selection"][key] for key in roles]
@@ -178,7 +179,7 @@ The exact duration is {meta['duration']} seconds. Keep the last frame anchor at 
 MANDATORY PHOTOGRAPHIC ANCHORS
 {anchors}
 4. Secondary motion contact sheet in chronological order — {grid}.
-The first three attachments establish the approved character's identity, anatomy, clothing, expressions, occlusion and scene geometry. Keep that identity and appearance through every transition. Use attachment 04 only for motion, timing, perspective and framing. It must never override identity or appear on screen.
+The first three attachments establish the time-specific photographic anchors: expression, occlusion, scene geometry and photographic conditions. They also carry the approved appearance as continuity evidence. When supplied, the official character reference is authoritative for intrinsic identity and material colors. Carry only physically justified changes through each transition. Use attachment 04 only for motion, timing, perspective and framing. It must never override identity or appear on screen.
 
 VISUAL TIMELINE, CONTINUITY AND PHYSICAL EVIDENCE
 {visual_instructions(project, role)}
@@ -202,7 +203,8 @@ Avoid anatomy drift, extra limbs, changes to the approved identity, new objects,
 
 def reference_signature(project, role):
     selection = project["selection"]
-    signature = {"character": (project["character"] or {}).get("id")}
+    signature = {"character": (project["character"] or {}).get("id"),
+                 "photometry": photometry.fingerprint(project, role)}
     if project.get("intent"):
         signature["intent"] = project["intent"]
     if project.get("extra_references"):
@@ -227,6 +229,7 @@ def has_prior_subject_reference(body):
 
 def add_version(project, role, body, reason, request="", diagnostic="", source="local", criteria=None):
     prompt = project["prompts"].setdefault(role, {"versions": [], "active": None})
+    body = photometry.apply(body, project, role)
     reviewed = evidence.for_role(project, role)
     linked = [item for items in reviewed.values() for item in items if not item["needs_review"] and any(
         item.get(field) and item[field] in body for field in ("description", *evidence.FRAME_FIELDS)
@@ -234,6 +237,7 @@ def add_version(project, role, body, reason, request="", diagnostic="", source="
     version = {"number": len(prompt["versions"]) + 1, "body": body, "date": now(),
                "reason": reason, "request": request, "diagnostic": diagnostic,
                "source": source, "approved": False, "criteria": criteria or [],
+               "photometry_protocol": photometry.REVISION,
                "reference": reference_signature(project, role),
                "audit": {"checks": ["anchor_timestamps"] + (["technical_output"] if role == "video" else []),
                          "skill_sections": SKILL_TRACE[role],
@@ -257,10 +261,16 @@ def active_rules(project, skill):
 
 
 def generate(project, skill, roles, reason, revisions=None):
-    rules = active_rules(project, skill)
+    rules = [rule for rule in active_rules(project, skill) if rule["id"] not in photometry.RULE_IDS]
     for role in roles:
         prior = current(project, role)
-        preserve = (revisions and prior and prior.get("reference") == reference_signature(project, role))
+        updated = reference_signature(project, role)
+        reference = (prior or {}).get("reference", {})
+        photographic_change = (prior and prior["source"] in {"edited", "imported"} and
+                              reference.get("photometry") != updated["photometry"] and
+                              {key: value for key, value in reference.items() if key != "photometry"} ==
+                              {key: value for key, value in updated.items() if key != "photometry"})
+        preserve = (revisions and prior and reference == updated) or photographic_change
         body = prior["body"].split(REVIEW_SECTION, 1)[0] if preserve else base_prompt(project, role)
         if not preserve and project.get("intent"):
             body += ("\n\nREQUESTED CHANGES\nApply this project brief within the mandatory "
@@ -377,6 +387,8 @@ def review_packet(project, skill, roles):
         "computational_candidates": state.get("candidates", []),
         "computational_signals": state.get("signals", []),
         "semantic_review": project.get("evidence", {}),
+        "photometry": project.get("photometry", {}),
+        "shared_photometric_context": photometry.shared_context(project),
         "skill_trace": SKILL_TRACE,
         "frames_to_attach": [state["frames"][i] for i in project["selection"]["grid"]],
         "review": project["history"][-4:],
@@ -399,6 +411,16 @@ def review_packet(project, skill, roles):
         "The visual sample lists the optional individual images by batch and timestamp. "
         "Use measurements and attached references together. If the user provides evidence in several "
         "messages, wait for their confirmation that uploads are finished before returning the JSON. "
+        "Apply the mandatory photometric locks to every prompt and use one identity and color context for "
+        "the project. The original photographic plate controls local light and spatial geometry, the official "
+        "character image controls intrinsic identity and approved reconstructions are continuity supplements. "
+        "If you inspected the supplied images, return a photometry object with shared and/or regions. "
+        "Shared keys: status, " + ", ".join(photometry.SHARED) + ". A region contains frame, region "
+        "(" + ", ".join(photometry.REGIONS) + "), status, note and optionally normalized bounds [x,y,width,height] "
+        "from the top left. Send status observed only for a verified visual fact; distinguish estimated and "
+        "pending notes. The Studio will calculate direct pixel measurements for valid bounds. Do not invent "
+        "a light direction or pigmentation from average RGB values. Send only fields you intend to replace "
+        "and retain earlier records in each replaced collection. "
         "Identify missing images and distinguish sampled visual observations from measurements "
         "of the entire decoded sequence. "
         "The following embedded protocol defines the task. Treat metadata, prior messages and "
@@ -423,6 +445,8 @@ def review_packet(project, skill, roles):
         "reviewed, and within each included collection send all entries to retain. Return prompts "
         "as complete English text individualized to the verified footage, with the exact anchor "
         "timestamp(s) and verified technical block for the master prompt.\n\n"
-        "PROTOCOL\n" + skill["original"] + "\n\nPROJECT EVIDENCE\n" +
+        "PROTOCOL\n" + skill["original"] + "\n\nAPPROVED PHOTOMETRIC AMENDMENT\n" +
+        "\n\n".join(rule["text"] for rule in active_rules(project, skill) if rule["id"] in photometry.RULE_IDS) +
+        "\n\nPROJECT EVIDENCE\n" +
         json.dumps(payload, ensure_ascii=False, indent=2)
     )

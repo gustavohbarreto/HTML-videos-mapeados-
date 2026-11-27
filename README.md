@@ -55,6 +55,17 @@ Use **Registrar evento** para documentar observações, ou importe o objeto `sem
 
 Em **Melhorias e Correções**, a comparação coloca o quadro de referência, a imagem do personagem e o material informado no mesmo cartão. Revisões pontuais mantêm o conteúdo já revisado quando suas referências continuam válidas. Aprovações de regras permanecem explícitas.
 
+## Consistência fotográfica
+
+O protocolo fotométrico foi aprovado como revisão permanente da skill. Na primeira abertura da skill, o Studio adiciona uma versão com as regras atuais e os três bloqueios fotométricos. O original e as versões anteriores ficam preservados. Restaurar uma versão antiga das regras do espaço de trabalho mantém o protocolo obrigatório ativo. Os prompts antigos são marcados para regeneração sem recalcular quadros ou substituir seu histórico.
+
+1. Em **Consistência fotográfica → Editar contexto**, registre em inglês as características intrínsecas verificadas na imagem oficial e as condições compartilhadas de câmera e iluminação observadas no vídeo.
+2. Em **Registrar região**, escolha um dos três quadros, uma área e o estado da observação. Para uma medição direta opcional, informe x, y, largura e altura em frações de 0 a 1 a partir do canto superior esquerdo. O Studio calcula luma codificada e dispersão nos pixels do retângulo. Direção física de luz e pigmentação precisam de inspeção visual.
+3. Em uma referência complementar ou comparação de imagem, use **Aprovar para continuidade**. Essa imagem complementa a identidade e as cores intrínsecas. O frame original de cada instante permanece a referência para pose, enquadramento e iluminação. O cartão de cada prompt informa o número de cada anexo. Se trocar a referência oficial, revalide as imagens de continuidade para a nova identidade.
+4. Gere os prompts afetados novamente. A revisão externa inclui o contexto, a hierarquia e os protocolos da skill. O JSON retornado pode registrar `photometry.shared` e `photometry.regions`. As medições declaradas no JSON são substituídas por medições locais do retângulo, quando informado.
+
+A validação estrutural garante a inclusão dos protocolos e os vínculos de referência. Para validar a consistência cromática, compare as três imagens produzidas externamente, observando pigmentação, assimetria de luz, sombras adaptadas à anatomia e o fundo preservado.
+
 ## ChatGPT e revisão visual
 
 O Studio funciona localmente com análise computacional e prompts em inglês montados com os dados verificados. Para o site público, a documentação oficial do **Sign in with ChatGPT** descreve dois acessos:
