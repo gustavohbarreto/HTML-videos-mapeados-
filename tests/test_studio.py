@@ -17,8 +17,18 @@ from unittest.mock import patch
 from PIL import Image
 
 from studio import media, photometry, prompts
-from studio.server import StudioServer
+from studio.server import StudioServer, open_browser
 from studio.storage import ROLES, SKILL, read, write
+
+
+class Launcher(unittest.TestCase):
+    def test_macos_hands_launch_url_to_default_browser(self):
+        url = "http://127.0.0.1:3000/launch/example"
+        with patch("studio.server.sys.platform", "darwin"), patch("studio.server.subprocess.run") as native_open:
+            with patch("studio.server.webbrowser.open") as fallback:
+                open_browser(url)
+        native_open.assert_called_once_with(["/usr/bin/open", url], check=True, capture_output=True)
+        fallback.assert_not_called()
 
 
 @unittest.skipUnless(media.tools_available(), "FFmpeg and FFprobe are required")
@@ -550,6 +560,31 @@ class Integration(unittest.TestCase):
         self.assertEqual({rule["id"] for rule in self.call("/api/skill")["active"]["rules"]}, photometry.RULE_IDS)
         self.client = second_client
         self.call("/api/projects", status=401)
+
+    def test_local_launch_redirect_and_ticket_protections(self):
+        with patch("studio.server.Handler.log_message") as access_log:
+            ticket = self.server.issue_launch_ticket()
+            route = "/launch/" + ticket
+            self.call(route, headers={"Sec-Fetch-Site": "cross-site"}, status=403, authorized=False)
+            self.call(route, headers={"Origin": "https://outside.example"}, status=403, authorized=False)
+            self.call(route, headers={"Host": "outside.example"}, status=403, authorized=False)
+            self.call(route, headers={"Sec-Fetch-Mode": "cors"}, status=403, authorized=False)
+            self.call(route, headers={"Sec-Purpose": "prefetch"}, status=403, authorized=False)
+            self.call("/api/status", status=401, authorized=False)
+            jar = http.cookiejar.CookieJar()
+            self.client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+            response = self.call(route, headers={"Sec-Fetch-Mode": "navigate"})
+            self.assertIn(b"Video Reconstruction Studio", response)
+            self.assertEqual(self.call("/api/status")["workspace"], "local")
+            secure = next(iter(jar))
+            self.assertTrue(secure.has_nonstandard_attr("HttpOnly"))
+            self.assertEqual(secure.get_nonstandard_attr("SameSite"), "Strict")
+            self.call(route, status=401, authorized=False)
+            expired = self.server.issue_launch_ticket()
+            with patch("studio.server.time.monotonic", return_value=time.monotonic() + 61):
+                self.call("/launch/" + expired, status=401, authorized=False)
+            self.assertFalse(ticket in str(access_log.call_args_list))
+            self.assertFalse(expired in str(access_log.call_args_list))
 
     def test_faults_and_local_security(self):
         route = self.create()

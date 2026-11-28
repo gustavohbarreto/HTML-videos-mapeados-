@@ -27,7 +27,7 @@ ffprobe -version
 ./start.sh --open
 ```
 
-O Python deve indicar `arm64`. O Studio tenta abrir o navegador em `http://127.0.0.1:3000`. Se a abertura automática falhar, acesse o endereço e use o código no arquivo privado `~/.local/share/video-reconstruction-studio/access-code`. No Finder, use **Ir → Ir para a pasta** para abrir o diretório de dados e localizar o arquivo. Encerre com **Ctrl+C**. Para abrir novamente, entre no checkout e execute `./start.sh --open`.
+O Python deve indicar `arm64`. O comando abre o navegador padrão na interface principal do Studio em `http://127.0.0.1:3000`, com a sessão da instalação pessoal já autorizada. Essa abertura também vale para um aplicativo `.app` que execute o mesmo comando. Encerre com **Ctrl+C**. Para abrir novamente, entre no checkout e execute `./start.sh --open`. Os espaços convidados continuam entrando com seus próprios códigos.
 
 Se a porta 3000 estiver ocupada, execute `./start.sh --open --port 3100` e use `http://127.0.0.1:3100`. O parâmetro `--data-dir` permite escolher outro diretório privado. Em Linux, instale Python, o suporte a `venv`, FFmpeg e FFprobe pelo gerenciador de pacotes e use `python3 -m venv .venv`.
 

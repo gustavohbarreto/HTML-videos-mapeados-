@@ -8,6 +8,8 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import webbrowser
@@ -69,6 +71,17 @@ class StudioServer(ThreadingHTTPServer):
             ticket = secrets.token_urlsafe(24)
             self.launch_ticket = (ticket, time.monotonic() + 60)
             return ticket
+
+    def consume_launch_ticket(self, ticket):
+        if not isinstance(ticket, str):
+            return None
+        with self.store.lock:
+            pending = self.launch_ticket
+            if (not pending or time.monotonic() > pending[1] or
+                    not secrets.compare_digest(ticket.encode(), pending[0].encode())):
+                return None
+            self.launch_ticket = None
+            return self.session_key
 
     def workspace(self, account):
         if account == "local":
@@ -139,6 +152,14 @@ class Handler(BaseHTTPRequestHandler):
             logging.exception("Erro interno")
             self.error(500, "Erro interno do Studio.")
 
+    def log_request(self, code="-", size="-"):
+        # The startup capability is single-use and must never be written to the access log.
+        if self.path.startswith("/launch/"):
+            self.log_message('"%s /launch/[redacted] %s" %s %s',
+                             self.command, self.request_version, str(code), str(size))
+        else:
+            super().log_request(code, size)
+
     def headers_secure(self):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -202,16 +223,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def establish_session(self):
         request = self.body(1024)
-        code, ticket = request.get("code"), request.get("ticket")
+        code = request.get("code")
         with self.server.store.lock:
-            pending = self.server.launch_ticket
-            valid_ticket = (isinstance(ticket, str) and pending and time.monotonic() <= pending[1]
-                            and secrets.compare_digest(ticket.encode(), pending[0].encode()))
-            valid_code = (isinstance(code, str)
-                          and secrets.compare_digest(code.encode(), self.server.access_code.encode()))
-            if valid_ticket:
-                self.server.launch_ticket = None
-            cookie = self.cookie(self.server.session_key) if valid_code or valid_ticket else None
+            if isinstance(code, str) and secrets.compare_digest(code.encode(), self.server.access_code.encode()):
+                token = self.server.session_key
+            else:
+                token = self.server.consume_launch_ticket(request.get("ticket"))
+            cookie = self.cookie(token) if token else None
         if cookie is None:
             token = self.server.accounts.login(code)
             if token is None:
@@ -219,10 +237,27 @@ class Handler(BaseHTTPRequestHandler):
             cookie = self.cookie(token, SESSION_SECONDS)
         return self.deliver({"authenticated": True}, cookie=cookie)
 
+    def open_local_session(self, ticket):
+        mode = self.headers.get("Sec-Fetch-Mode")
+        purpose = self.headers.get("Sec-Purpose", "") + self.headers.get("Purpose", "")
+        if (mode and mode != "navigate") or any(word in purpose.lower() for word in ("prefetch", "prerender")):
+            return self.error(403, "A abertura do Studio requer uma navegação direta.")
+        token = self.server.consume_launch_ticket(ticket)
+        if token is None:
+            return self.error(401, "A autorização de abertura expirou. Abra o Studio novamente pelo aplicativo.")
+        self.send_response(303)
+        self.headers_secure()
+        self.send_header("Set-Cookie", self.cookie(token))
+        self.send_header("Location", "/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def route(self, method, parts, query):
         if method == "GET" and parts in ([""], ["app.js"], ["style.css"]):
             name = "index.html" if not parts[0] else parts[0]
             return self.file(WEB / name)
+        if method == "GET" and len(parts) == 2 and parts[0] == "launch":
+            return self.open_local_session(parts[1])
         if method == "POST" and parts == ["api", "session"]:
             return self.establish_session()
         if parts[:1] != ["api"]:
@@ -579,6 +614,17 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(data)
 
 
+def open_browser(url):
+    if sys.platform == "darwin":
+        try:
+            subprocess.run(["/usr/bin/open", url], check=True, capture_output=True)
+            return
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    if not webbrowser.open(url):
+        logging.error("O navegador padrão não abriu. Confira o navegador padrão do sistema e tente novamente.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=3000)
@@ -592,8 +638,8 @@ def main():
             address = f"http://127.0.0.1:{server.server_port}"
             print(f"Video Reconstruction Studio • {address}", flush=True)
             if args.open:
-                target = address + "/#launch=" + server.issue_launch_ticket()
-                Thread(target=webbrowser.open, args=(target,), daemon=True).start()
+                target = address + "/launch/" + server.issue_launch_ticket()
+                Thread(target=open_browser, args=(target,), daemon=True).start()
             try:
                 server.serve_forever()
             except KeyboardInterrupt:

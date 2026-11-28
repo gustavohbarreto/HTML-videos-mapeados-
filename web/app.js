@@ -1133,13 +1133,7 @@ async function initialize() {
   }
 }
 
-const launchTicket = new URLSearchParams(location.hash.slice(1)).get("launch");
-if (launchTicket) {
-  window.history.replaceState(null, "", location.pathname + location.search);
-  openSession({ticket: launchTicket}).catch((error) => { showAccess(false); notify(error.message); });
-} else {
-  initialize();
-}
+initialize();
 $("#access-code").addEventListener("keydown", (event) => {
   if (event.key === "Enter") pair(event.target.value).catch((error) => notify(error.message));
 });

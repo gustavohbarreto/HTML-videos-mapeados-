@@ -1,10 +1,16 @@
 """Browser checks for the user-facing local workflow."""
 import os
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from PIL import Image
 
@@ -17,8 +23,70 @@ except ImportError:
     sync_playwright = None
 
 
+@contextmanager
+def launched_studio(directory, port):
+    capture = directory / "navigation"
+    capture.unlink(missing_ok=True)
+    # Observe the exact request delivered to the OS browser opener by --open.
+    script = (
+        "import sys; from pathlib import Path; from studio import server; "
+        "capture = Path(sys.argv.pop(1)); "
+        "server.open_browser = lambda address: capture.write_text(address); server.main()"
+    )
+    with subprocess.Popen([sys.executable, "-c", script, str(capture), "--open", "--port",
+                           str(port), "--data-dir", str(directory / "data")],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            deadline = time.monotonic() + 10
+            address = ""
+            while time.monotonic() < deadline and process.poll() is None:
+                if capture.exists():
+                    address = capture.read_text()
+                    if address:
+                        break
+                time.sleep(.03)
+            if not address:
+                raise AssertionError("O servidor não iniciou a navegação automática.")
+            yield address
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            _, diagnostics = process.communicate(timeout=12)
+            if process.returncode != 0:
+                raise AssertionError("O servidor não encerrou normalmente. " + diagnostics)
+            if address and urlsplit(address).path.split("/")[-1] in diagnostics:
+                raise AssertionError("Uma autorização de abertura apareceu nos logs.")
+
+
 @unittest.skipUnless(sync_playwright and media.tools_available(), "Playwright and FFmpeg are required")
 class BrowserWorkflow(unittest.TestCase):
+    def test_open_authorizes_directly_after_full_server_restart(self):
+        with tempfile.TemporaryDirectory() as directory, sync_playwright() as playwright:
+            root = Path(directory)
+            binary = os.getenv("STUDIO_CHROMIUM") or shutil.which("chromium")
+            browser = playwright.chromium.launch(executable_path=binary)
+            try:
+                page = browser.new_page()
+                with launched_studio(root, 0) as url:
+                    port = urlsplit(url).port
+                    home = f"http://127.0.0.1:{port}/"
+                    self.assertEqual(page.request.get(home + "api/status").status, 401)
+                    page.goto(url)
+                    expect(page).to_have_url(home)
+                    expect(page.get_by_role("heading", name="Reconstrução de vídeo")).to_be_visible()
+                    expect(page.get_by_label("Código da instalação")).to_be_hidden()
+                    self.assertEqual(page.request.get(home + "api/status").json()["workspace"], "local")
+                    self.assertEqual(page.request.get(url).status, 401)
+                with launched_studio(root, port) as reopened:
+                    self.assertEqual(page.request.get(home + "api/status").status, 401)
+                    page.goto(reopened)
+                    expect(page).to_have_url(home)
+                    expect(page.get_by_role("heading", name="Reconstrução de vídeo")).to_be_visible()
+                    expect(page.get_by_label("Código da instalação")).to_be_hidden()
+                    self.assertEqual(page.request.get(home + "api/status").json()["workspace"], "local")
+            finally:
+                browser.close()
+
     def test_upload_play_revise_and_reopen(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
